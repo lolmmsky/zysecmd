@@ -923,7 +923,7 @@
     if (cleaned.trim().length === 0) return;
     const text = execute ? `${cleaned}\r` : cleaned;
     const sent = pane.sendInput(text);
-    if (sent && execute && pane.isCmd()) {
+    if (sent && execute && pane.usesSyntheticCmdHistory()) {
       void historyRecordBestEffort({
         command: cleaned,
         cwd: pane.getCwd(),

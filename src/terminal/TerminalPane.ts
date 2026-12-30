@@ -176,6 +176,8 @@ export class TerminalPane {
   private dataDisposable: IDisposable | null = null;
   private scrollDisposable: IDisposable | null = null;
   private osc133Disposable: IDisposable | null = null;
+  private osc6973Disposable: IDisposable | null = null;
+  private clinkActive = false;
   private promptMarker: IMarker | null = null;
   private blockPromptMarker: IMarker | null = null;
   private unlistenExit: UnlistenFn | null = null;
@@ -311,20 +313,31 @@ export class TerminalPane {
       const initialCols = clampCols(this.term.cols);
       const initialRows = clampRows(this.term.rows);
 
+      this.osc6973Disposable = this.term.parser.registerOscHandler(6973, (data) => {
+        if (this.disposed) return true;
+        if (this.isCmdShell && (data === 'clink;1' || data.startsWith('cmd;'))) {
+          this.clinkActive = true;
+          this.cmdCapture?.onOutputClearedOrCommandStart();
+          this.clearPromptMarker();
+        }
+        return true;
+      });
+
       this.osc133Disposable = this.term.parser.registerOscHandler(133, (data) => {
         if (this.disposed) return true;
+        const syntheticCmd = this.isCmdShell && !this.clinkActive;
         if (data === 'A' || data.startsWith('A;')) {
-          if (this.isCmdShell && this.blockTracker.getActive()) {
+          if (syntheticCmd && this.blockTracker.getActive()) {
             this.finishBlockSync(null);
           }
           this.clearBlockPromptMarker();
-          if (this.cmdCapture) {
+          if (this.cmdCapture && !this.clinkActive) {
             this.cmdCapture.onOutputClearedOrCommandStart();
             this.clearPromptMarker();
           }
         } else if (data === 'B' || data.startsWith('B;')) {
           this.captureBlockPromptMarker();
-          if (this.cmdCapture) {
+          if (this.cmdCapture && !this.clinkActive) {
             this.capturePromptReadyCursor();
           }
         } else if (data === 'C' || data.startsWith('C;')) {
@@ -332,11 +345,11 @@ export class TerminalPane {
             this.cmdCapture.onOutputClearedOrCommandStart();
             this.clearPromptMarker();
           }
-          if (!this.isCmdShell) {
+          if (!syntheticCmd) {
             this.startNonCmdBlockSync();
           }
         } else if (data === 'D' || data.startsWith('D;')) {
-          if (!this.isCmdShell) {
+          if (!syntheticCmd) {
             this.finishBlockSync(parseOsc133ExitCode(data));
           }
         }
@@ -346,7 +359,7 @@ export class TerminalPane {
       this.dataDisposable = this.term.onData((data) => {
         if (!this.paneId || this.disposed) return;
 
-        if (this.cmdCapture) {
+        if (this.cmdCapture && !this.clinkActive) {
           if (data.includes('\x03')) {
             this.cmdCapture.onOutputClearedOrCommandStart();
             this.clearPromptMarker();
@@ -618,6 +631,10 @@ export class TerminalPane {
     return this.isCmdShell;
   }
 
+  usesSyntheticCmdHistory(): boolean {
+    return this.isCmdShell && !this.clinkActive;
+  }
+
   applyAppearance(opts: AppearanceOptions): void {
     if (this.disposed) return;
     this.term.options.theme = toXtermTheme(opts.theme);
@@ -641,7 +658,7 @@ export class TerminalPane {
 
   sendInput(text: string): boolean {
     if (this.disposed || !this.paneId || text.length === 0) return false;
-    if (this.cmdCapture) {
+    if (this.cmdCapture && !this.clinkActive) {
       if (text.includes('\r') && this.cmdCapture.isReady()) {
         this.cmdCapture.onOutputClearedOrCommandStart();
         this.clearPromptMarker();
@@ -711,6 +728,9 @@ export class TerminalPane {
 
     this.osc133Disposable?.dispose();
     this.osc133Disposable = null;
+
+    this.osc6973Disposable?.dispose();
+    this.osc6973Disposable = null;
 
     this.clearPromptMarker();
     this.clearBlockPromptMarker();

@@ -12,6 +12,7 @@ pub enum OscEvent {
     CommandEnd { exit_code: Option<i32> },
     Cwd(String),
     CommandLine(String),
+    NativeOscIntegration,
 }
 
 #[derive(Debug)]
@@ -115,6 +116,9 @@ fn parse_osc133(rest: &str) -> Option<OscEvent> {
 }
 
 fn parse_osc6973(rest: &str) -> Option<OscEvent> {
+    if rest == "clink;1" {
+        return Some(OscEvent::NativeOscIntegration);
+    }
     let encoded = rest.strip_prefix("cmd;")?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -297,6 +301,11 @@ mod tests {
         let mut scanner = OscScanner::new();
         assert_eq!(scanner.feed(stream.as_bytes()), expected);
         assert_eq!(feed_byte_by_byte(stream.as_bytes()), expected);
+
+        let clink_bel = b"\x1b]6973;clink;1\x07";
+        let clink_st = b"\x1b]6973;clink;1\x1b\\";
+        assert_eq!(scanner.feed(clink_bel), vec![OscEvent::NativeOscIntegration]);
+        assert_eq!(feed_byte_by_byte(clink_st), vec![OscEvent::NativeOscIntegration]);
     }
 
     #[test]

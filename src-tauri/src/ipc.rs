@@ -542,6 +542,13 @@ pub async fn git_info(cwd: String) -> AppResult<Option<crate::git_info::GitInfo>
         .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to inspect git info: {e}"))))
 }
 
+#[tauri::command]
+pub async fn clink_status() -> AppResult<bool> {
+    tauri::async_runtime::spawn_blocking(crate::shell::detect_clink)
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to detect clink: {e}"))))
+}
+
 pub fn create_app_window(
     app: &AppHandle,
     layout_name: Option<String>,
@@ -623,7 +630,7 @@ fn persist_shell_event(
             exit_code,
             duration_ms,
             command: Some(cmd),
-        } if capture_from_shell && ctx.shell_kind != ShellKind::Cmd => {
+        } if capture_from_shell && (ctx.shell_kind != ShellKind::Cmd || ctx.native_osc_cmd) => {
             let started_at = now_unix_ms().saturating_sub(duration_ms.unwrap_or(0).max(0));
             let filter = privacy_filter.read();
             if let Err(err) = history_store.record_run(
@@ -725,6 +732,7 @@ mod tests {
             window_label: "main".to_string(),
             shell_name: shell_name.to_string(),
             shell_kind,
+            native_osc_cmd: false,
             cwd: cwd.map(ToOwned::to_owned),
             event,
         }
@@ -855,6 +863,24 @@ mod tests {
         assert_eq!(dirs.len(), 1);
         assert_eq!(dirs[0].path, "L:\\aisoft\\rustcmd");
         assert_eq!(dirs[0].visit_count, 1);
+
+        // Clink-upgraded cmd.exe CommandEnd MUST persist with exact exit code.
+        let mut clink_ctx = make_ctx(
+            ShellKind::Cmd,
+            "cmd",
+            Some("L:\\aisoft\\rustcmd"),
+            ShellLifecycleEvent::CommandEnd {
+                exit_code: Some(2),
+                duration_ms: Some(90),
+                command: Some("findstr foo bar".to_string()),
+            },
+        );
+        clink_ctx.native_osc_cmd = true;
+        persist_shell_event(&history_store, &dir_store, &filter, true, &clink_ctx);
+        let hits = history_store.search("findstr", None, 10).expect("search clink hit");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].command, "findstr foo bar");
+        assert_eq!(hits[0].fail_count, 1);
     }
 
     #[test]

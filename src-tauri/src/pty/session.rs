@@ -49,6 +49,7 @@ pub struct SessionEventCtx {
     pub window_label: String,
     pub shell_name: String,
     pub shell_kind: ShellKind,
+    pub native_osc_cmd: bool,
     pub cwd: Option<String>,
     pub event: ShellLifecycleEvent,
 }
@@ -67,6 +68,7 @@ pub struct SessionMeta {
 #[derive(Debug)]
 pub struct SessionTracker {
     pub shell_kind: ShellKind,
+    pub has_native_osc_cmd: bool,
     pub prompt_ready: bool,
     pub in_command: bool,
     pub command_started_at: Option<Instant>,
@@ -79,6 +81,7 @@ impl SessionTracker {
     pub fn new(shell_kind: ShellKind, initial_cwd: Option<String>) -> Self {
         Self {
             shell_kind,
+            has_native_osc_cmd: false,
             prompt_ready: false,
             in_command: false,
             command_started_at: None,
@@ -90,9 +93,13 @@ impl SessionTracker {
 
     pub fn handle_osc(&mut self, event: OscEvent) -> Option<ShellLifecycleEvent> {
         match event {
+            OscEvent::NativeOscIntegration => {
+                self.has_native_osc_cmd = true;
+                None
+            }
             OscEvent::PromptStart => {
                 self.prompt_ready = false;
-                if self.shell_kind == ShellKind::Cmd && self.in_command {
+                if self.shell_kind == ShellKind::Cmd && !self.has_native_osc_cmd && self.in_command {
                     let duration_ms = self
                         .command_started_at
                         .take()
@@ -116,10 +123,19 @@ impl SessionTracker {
                 Some(ShellLifecycleEvent::PromptReady)
             }
             OscEvent::CommandLine(cmd) => {
+                if self.shell_kind == ShellKind::Cmd {
+                    self.has_native_osc_cmd = true;
+                }
                 self.last_command = Some(cmd);
                 None
             }
             OscEvent::CommandStart => {
+                if self.shell_kind == ShellKind::Cmd {
+                    self.has_native_osc_cmd = true;
+                    if self.in_command {
+                        return None;
+                    }
+                }
                 self.prompt_ready = false;
                 self.in_command = true;
                 self.command_started_at = Some(Instant::now());
@@ -129,6 +145,9 @@ impl SessionTracker {
                 })
             }
             OscEvent::CommandEnd { exit_code } => {
+                if self.shell_kind == ShellKind::Cmd {
+                    self.has_native_osc_cmd = true;
+                }
                 let duration_ms = self
                     .command_started_at
                     .take()
@@ -149,7 +168,11 @@ impl SessionTracker {
     }
 
     pub fn handle_write(&mut self, data: &[u8]) -> Option<ShellLifecycleEvent> {
-        if self.shell_kind == ShellKind::Cmd && self.prompt_ready && data.contains(&b'\r') {
+        if self.shell_kind == ShellKind::Cmd
+            && !self.has_native_osc_cmd
+            && self.prompt_ready
+            && data.contains(&b'\r')
+        {
             self.prompt_ready = false;
             self.in_command = true;
             self.command_started_at = Some(Instant::now());
@@ -288,10 +311,10 @@ impl PtySession {
             let mut tracker = self.tracker.lock();
             tracker
                 .handle_write(data)
-                .map(|event| (tracker.current_cwd.clone(), event))
+                .map(|event| (tracker.current_cwd.clone(), tracker.has_native_osc_cmd, event))
         };
-        if let Some((cwd, event)) = pending {
-            emit_event(&self.on_event, &self.meta, cwd, event);
+        if let Some((cwd, native_osc_cmd, event)) = pending {
+            emit_event(&self.on_event, &self.meta, native_osc_cmd, cwd, event);
         }
         Ok(())
     }
@@ -377,21 +400,21 @@ fn run_flusher_loop(
                 batch.extend_from_slice(&chunk);
 
                 if !osc_events.is_empty() {
-                    let pending: Vec<(Option<String>, ShellLifecycleEvent)> = {
+                    let pending: Vec<(Option<String>, bool, ShellLifecycleEvent)> = {
                         let mut guard = tracker.lock();
                         osc_events
                             .into_iter()
                             .filter_map(|osc| {
                                 guard
                                     .handle_osc(osc)
-                                    .map(|evt| (guard.current_cwd.clone(), evt))
+                                    .map(|evt| (guard.current_cwd.clone(), guard.has_native_osc_cmd, evt))
                             })
                             .collect()
                     };
 
                     // Flush raw bytes before PromptReady/CommandEnd so consumers reading the
                     // terminal buffer observe up-to-date output, and skip if channel closed.
-                    let needs_pre_flush = pending.iter().any(|(_, evt)| {
+                    let needs_pre_flush = pending.iter().any(|(_, _, evt)| {
                         matches!(
                             evt,
                             ShellLifecycleEvent::PromptReady
@@ -406,8 +429,8 @@ fn run_flusher_loop(
                         break;
                     }
 
-                    for (cwd, event) in pending {
-                        emit_event(&on_event, &meta, cwd, event);
+                    for (cwd, native_osc_cmd, event) in pending {
+                        emit_event(&on_event, &meta, native_osc_cmd, cwd, event);
                     }
                 }
 
@@ -446,15 +469,21 @@ fn run_flusher_loop(
 
     let exit_code = child.wait().ok().map(|status| status.exit_code() as i32);
 
-    let cwd = {
+    let (cwd, native_osc_cmd) = {
         let mut guard = tracker.lock();
         guard.alive = false;
         guard.in_command = false;
         guard.command_started_at = None;
-        guard.current_cwd.clone()
+        (guard.current_cwd.clone(), guard.has_native_osc_cmd)
     };
 
-    emit_event(&on_event, &meta, cwd, ShellLifecycleEvent::Exit { exit_code });
+    emit_event(
+        &on_event,
+        &meta,
+        native_osc_cmd,
+        cwd,
+        ShellLifecycleEvent::Exit { exit_code },
+    );
 }
 
 fn flush_batch(batch: &mut Vec<u8>, batch_started: &mut Option<Instant>, on_data: &DataSink) -> bool {
@@ -466,6 +495,7 @@ fn flush_batch(batch: &mut Vec<u8>, batch_started: &mut Option<Instant>, on_data
 fn emit_event(
     on_event: &EventSink,
     meta: &SessionMeta,
+    native_osc_cmd: bool,
     cwd: Option<String>,
     event: ShellLifecycleEvent,
 ) {
@@ -474,6 +504,7 @@ fn emit_event(
         window_label: meta.window_label.clone(),
         shell_name: meta.shell_name.clone(),
         shell_kind: meta.shell_kind,
+        native_osc_cmd,
         cwd,
         event,
     });
@@ -647,5 +678,52 @@ mod tests {
             clamp_pty_size(u16::MAX, u16::MAX),
             (i16::MAX as u16, i16::MAX as u16)
         );
+    }
+
+    #[test]
+    fn tracker_upgrades_cmd_session_when_clink_osc_arrives() {
+        let mut tracker = SessionTracker::new(ShellKind::Cmd, Some(r"C:\work".to_string()));
+        assert!(!tracker.has_native_osc_cmd);
+
+        assert_eq!(tracker.handle_osc(OscEvent::NativeOscIntegration), None);
+        assert!(tracker.has_native_osc_cmd);
+        assert_eq!(
+            tracker.handle_osc(OscEvent::PromptReady),
+            Some(ShellLifecycleEvent::PromptReady)
+        );
+
+        // Once Clink is active, Enter must not synthesize CommandStart.
+        assert_eq!(tracker.handle_write(b"dir\r"), None);
+        assert!(!tracker.in_command);
+
+        assert_eq!(
+            tracker.handle_osc(OscEvent::CommandLine("dir /b".to_string())),
+            None
+        );
+        let started = tracker.handle_osc(OscEvent::CommandStart);
+        assert!(matches!(
+            started,
+            Some(ShellLifecycleEvent::CommandStart {
+                command: Some(ref cmd),
+                started_at: _
+            }) if cmd == "dir /b"
+        ));
+
+        // Duplicate CommandStart while already running is suppressed.
+        assert_eq!(tracker.handle_osc(OscEvent::CommandStart), None);
+
+        // PromptStart while running must not synthesize CommandEnd when Clink is active.
+        assert_eq!(tracker.handle_osc(OscEvent::PromptStart), None);
+        assert!(tracker.in_command);
+
+        let ended = tracker.handle_osc(OscEvent::CommandEnd { exit_code: Some(3) });
+        assert!(matches!(
+            ended,
+            Some(ShellLifecycleEvent::CommandEnd {
+                exit_code: Some(3),
+                duration_ms: Some(_),
+                command: Some(ref cmd)
+            }) if cmd == "dir /b"
+        ));
     }
 }

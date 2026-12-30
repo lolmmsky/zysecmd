@@ -431,6 +431,10 @@ export async function gitInfo(cwd: string): Promise<GitInfo | null> {
   return invoke<GitInfo | null>('git_info', { cwd });
 }
 
+export async function clinkStatus(): Promise<boolean> {
+  return invoke<boolean>('clink_status');
+}
+
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {
   return listen<PromptReadyEvent>('shell://prompt-ready', (e) => handler(e.payload));
 }

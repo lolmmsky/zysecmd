@@ -427,6 +427,7 @@ pub fn run() {
             ipc::fs_resolve_dir,
             ipc::fs_inspect_paths,
             ipc::git_info,
+            ipc::clink_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");

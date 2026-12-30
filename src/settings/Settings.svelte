@@ -3,6 +3,7 @@
   import {
     autostartSet,
     autostartStatus,
+    clinkStatus,
     configOpenFile,
     configUpdate,
     contextMenuSet,
@@ -87,6 +88,7 @@
   let autostartBusy = $state(false);
   let autostartError = $state<string | null>(null);
   let autostartSuccess = $state<string | null>(null);
+  let clinkDetected = $state<boolean | null>(null);
   let mounted = true;
 
   let confirmClearHistory = $state(false);
@@ -164,6 +166,13 @@
     modalEl?.focus();
     void loadContextMenuStatus();
     void loadAutostartStatus();
+    void clinkStatus()
+      .then((detected) => {
+        if (mounted) clinkDetected = detected;
+      })
+      .catch(() => {
+        if (mounted) clinkDetected = false;
+      });
     return () => {
       mounted = false;
     };
@@ -638,6 +647,24 @@
               {:else if contextMenuSuccess}
                 <div class="inline-success">{contextMenuSuccess}</div>
               {/if}
+            </div>
+
+            <div class="context-menu-card">
+              <div class="context-menu-header">
+                <span class="field-label">Clink 增强（cmd.exe）</span>
+                <span class={['small-text', clinkDetected ? 'inline-success' : 'muted']}>
+                  {#if clinkDetected === null}
+                    检测中...
+                  {:else if clinkDetected}
+                    已检测到（自动启用精确退出码与命令捕获）
+                  {:else}
+                    未安装 Clink（内置兼容模式）
+                  {/if}
+                </span>
+              </div>
+              <div class="muted small-text">
+                通过 CLINK_PATH 自动注入集成脚本，不会修改用户原有的 %LOCALAPPDATA%\clink 目录
+              </div>
             </div>
           </div>
         {:else if activeTab === 'appearance'}
