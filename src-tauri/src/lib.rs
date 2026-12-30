@@ -13,7 +13,8 @@ use crate::ipc::{AppState, WindowBootstrap};
 use crate::pty::manager::PtyManager;
 use crate::shell::{detect_profiles, materialize_scripts};
 use crate::store::{
-    now_unix_ms, Db, DirStore, FavoritesStore, HistoryStore, LayoutsStore, PrivacyFilter,
+    now_unix_ms, Db, DirFavoritesStore, DirStore, FavoritesStore, HistoryStore, LayoutsStore,
+    PrivacyFilter,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -134,6 +135,7 @@ pub fn run() {
     let db = Db::open(&data_dir.join("data.db")).expect("failed to open sqlite database");
     let history_store = HistoryStore::new(db.clone());
     let dir_store = DirStore::new(db.clone());
+    let dir_favorites_store = DirFavoritesStore::new(db.clone());
     let favorites_store = FavoritesStore::new(db.clone());
     let layouts_store = LayoutsStore::new(db);
     let config_manager = Arc::new(
@@ -183,6 +185,7 @@ pub fn run() {
         window_bootstrap: Mutex::new(initial_bootstrap),
         history_store,
         dir_store,
+        dir_favorites_store,
         favorites_store,
         layouts_store,
         privacy_filter: Arc::new(RwLock::new(privacy_filter)),
@@ -399,6 +402,10 @@ pub fn run() {
             ipc::favorites_list,
             ipc::favorites_upsert,
             ipc::favorites_delete,
+            ipc::dir_favorites_list,
+            ipc::dir_favorites_upsert,
+            ipc::dir_favorites_toggle,
+            ipc::dir_favorites_delete,
             ipc::layout_save,
             ipc::layout_load,
             ipc::layout_list,

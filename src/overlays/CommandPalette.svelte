@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import {
+    dirFavoritesList,
     favoritesList,
     layoutList,
+    type DirFavorite,
     type Favorite,
     type LayoutSummary,
     type ShellProfile,
@@ -10,7 +12,7 @@
   import { DEFAULT_KEYBINDINGS } from '../keymap';
   import { parseParams } from './template';
 
-  type PaletteCategory = 'action' | 'profile' | 'favorite' | 'layout';
+  type PaletteCategory = 'action' | 'profile' | 'favorite' | 'dir' | 'layout';
 
   interface PaletteItem {
     id: string;
@@ -29,6 +31,7 @@
     onNewTabProfile: (profileName: string) => void;
     onOpenFavorite: (fav: Favorite) => void;
     onOpenLaunchConfig: (layoutName: string) => void;
+    onSelectDir?: (path: string) => void;
   }
 
   let {
@@ -38,6 +41,7 @@
     onNewTabProfile,
     onOpenFavorite,
     onOpenLaunchConfig,
+    onSelectDir,
   }: Props = $props();
 
   const ACTION_DEFS: ReadonlyArray<{ id: string; label: string; keywords: string }> = [
@@ -65,6 +69,7 @@
     action: '动作',
     profile: '配置',
     favorite: '收藏',
+    dir: '目录',
     layout: '布局',
   };
 
@@ -102,6 +107,7 @@
 
   let query = $state('');
   let favorites = $state<Favorite[]>([]);
+  let dirFavorites = $state<DirFavorite[]>([]);
   let layouts = $state<LayoutSummary[]>([]);
   let selectedIndex = $state(0);
   let inputEl = $state<HTMLInputElement | undefined>();
@@ -196,6 +202,17 @@
       });
     }
 
+    for (const dirFav of dirFavorites) {
+      out.push({
+        id: `dir:${dirFav.id ?? dirFav.path}`,
+        category: 'dir',
+        label: `目录: ${dirFav.name}`,
+        subtitle: dirFav.path,
+        keywords: `dir folder favorite bookmark cd ${dirFav.name} ${dirFav.path}`,
+        run: () => onSelectDir?.(dirFav.path),
+      });
+    }
+
     for (const layout of layouts) {
       out.push({
         id: `layout:${layout.name}`,
@@ -268,15 +285,20 @@
 
   onMount(() => {
     inputEl?.focus();
-    void Promise.allSettled([favoritesList(), layoutList()]).then(([favRes, layoutRes]) => {
-      if (destroyed) return;
-      if (favRes.status === 'fulfilled') {
-        favorites = favRes.value;
-      }
-      if (layoutRes.status === 'fulfilled') {
-        layouts = layoutRes.value;
-      }
-    });
+    void Promise.allSettled([favoritesList(), dirFavoritesList(), layoutList()]).then(
+      ([favRes, dirFavRes, layoutRes]) => {
+        if (destroyed) return;
+        if (favRes.status === 'fulfilled') {
+          favorites = favRes.value;
+        }
+        if (dirFavRes.status === 'fulfilled') {
+          dirFavorites = dirFavRes.value;
+        }
+        if (layoutRes.status === 'fulfilled') {
+          layouts = layoutRes.value;
+        }
+      },
+    );
   });
 
   onDestroy(() => {
@@ -299,7 +321,7 @@
       <input
         type="text"
         class="overlay-input"
-        placeholder="输入命令、Shell 配置、收藏或启动配置..."
+        placeholder="输入命令、Shell 配置、目录、收藏或启动配置..."
         bind:this={inputEl}
         bind:value={query}
         oninput={() => {
@@ -495,6 +517,12 @@
     color: #fde68a;
     border-color: rgba(250, 204, 21, 0.32);
     background-color: rgba(250, 204, 21, 0.08);
+  }
+
+  .category-chip.cat-dir {
+    color: #86efac;
+    border-color: rgba(74, 222, 128, 0.35);
+    background-color: rgba(74, 222, 128, 0.08);
   }
 
   .category-chip.cat-layout {

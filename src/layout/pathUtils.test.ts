@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { splitPathSegments, windowsPathToWsl } from './pathUtils';
+import { normalizePathKey, splitPathSegments, windowsPathToWsl } from './pathUtils';
 
 describe('splitPathSegments', () => {
   it('splits standard Windows paths', () => {
@@ -86,5 +86,17 @@ describe('windowsPathToWsl', () => {
     expect(windowsPathToWsl('E:')).toBe('/mnt/e');
     expect(windowsPathToWsl('/home/user/proj')).toBeNull();
     expect(windowsPathToWsl('\\\\server\\share')).toBeNull();
+  });
+});
+
+describe('normalizePathKey', () => {
+  it('normalizes slashes, case, and trailing separators while preserving roots', () => {
+    expect(normalizePathKey('L:\\aisoft\\rustcmd')).toBe('l:/aisoft/rustcmd');
+    expect(normalizePathKey('l:/aisoft/rustcmd/')).toBe('l:/aisoft/rustcmd');
+    expect(normalizePathKey('  l:/aisoft/rustcmd///  ')).toBe('l:/aisoft/rustcmd');
+    expect(normalizePathKey('C:\\')).toBe('c:/');
+    expect(normalizePathKey('C:///')).toBe('c:/');
+    expect(normalizePathKey('/')).toBe('/');
+    expect(normalizePathKey('///')).toBe('/');
   });
 });

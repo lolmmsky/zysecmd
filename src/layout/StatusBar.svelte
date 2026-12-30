@@ -7,8 +7,10 @@
     profile: string;
     visible?: boolean;
     zoomed?: boolean;
+    isFavorite?: boolean;
     onNavigateDir?: (path: string) => Promise<boolean> | boolean | void;
     onOpenBrowser?: () => void;
+    onToggleFavorite?: () => void;
     onEditDone?: () => void;
   }
 
@@ -17,8 +19,10 @@
     profile,
     visible = true,
     zoomed = false,
+    isFavorite = false,
     onNavigateDir,
     onOpenBrowser,
+    onToggleFavorite,
     onEditDone,
   }: Props = $props();
 
@@ -212,6 +216,17 @@
         >
           ✎
         </button>
+
+        <button
+          type="button"
+          class={['addr-action-btn', 'fav-btn', isFavorite && 'favorited']}
+          disabled={!cwd.trim()}
+          title={isFavorite ? '取消收藏当前目录' : '收藏当前目录'}
+          aria-label={isFavorite ? '取消收藏当前目录' : '收藏当前目录'}
+          onclick={() => onToggleFavorite?.()}
+        >
+          {isFavorite ? '★' : '☆'}
+        </button>
       {/if}
     </div>
 
@@ -291,10 +306,20 @@
     flex-shrink: 0;
   }
 
-  .edit-btn {
+  .edit-btn,
+  .fav-btn {
     width: 22px;
     padding: 0;
     font-size: 12px;
+  }
+
+  .fav-btn.favorited {
+    color: var(--accent);
+  }
+
+  .addr-action-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .breadcrumb-bar {

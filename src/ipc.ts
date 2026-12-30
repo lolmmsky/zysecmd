@@ -66,6 +66,14 @@ export interface Favorite {
   sortOrder: number;
 }
 
+export interface DirFavorite {
+  id: number | null;
+  name: string;
+  path: string;
+  sortOrder: number;
+  createdAt: number;
+}
+
 export interface LayoutSummary {
   name: string;
   updatedAt: number;
@@ -145,6 +153,7 @@ export interface AppBootstrapPayload {
   bootstrap: WindowBootstrap | null;
   layoutJson: string | null;
   startHidden?: boolean;
+  dirFavorites?: DirFavorite[];
 }
 
 export interface OpenCwdEvent {
@@ -304,6 +313,25 @@ export async function favoritesUpsert(item: Favorite): Promise<Favorite> {
 
 export async function favoritesDelete(id: number): Promise<void> {
   return invoke<void>('favorites_delete', { id });
+}
+
+export async function dirFavoritesList(): Promise<DirFavorite[]> {
+  return invoke<DirFavorite[]>('dir_favorites_list');
+}
+
+export async function dirFavoritesUpsert(item: DirFavorite): Promise<DirFavorite> {
+  return invoke<DirFavorite>('dir_favorites_upsert', { item });
+}
+
+export async function dirFavoritesToggle(
+  path: string,
+  name: string | null = null,
+): Promise<DirFavorite | null> {
+  return invoke<DirFavorite | null>('dir_favorites_toggle', { path, name });
+}
+
+export async function dirFavoritesDelete(id: number): Promise<void> {
+  return invoke<void>('dir_favorites_delete', { id });
 }
 
 export async function layoutSave(name: string, json: string): Promise<void> {

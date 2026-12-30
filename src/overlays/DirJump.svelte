@@ -1,25 +1,73 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { dirsSearch, type DirHit } from '../ipc';
-  import { buildCdCommand, formatRelativeTime, type CdShellKind } from './format';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { dirsSearch, type DirFavorite, type DirHit } from '../ipc';
+  import { normalizePathKey } from '../layout/pathUtils';
+  import { formatRelativeTime } from './format';
+
+  type SelectResult = { ok: true } | { ok: false; reason: string };
+
+  type DisplayRow =
+    | { kind: 'favorite'; key: string; fav: DirFavorite }
+    | { kind: 'recent'; key: string; hit: DirHit };
 
   interface Props {
-    shellKind: CdShellKind;
+    favorites: DirFavorite[];
     onClose: () => void;
-    onSelect: (cdCommand: string) => void;
+    onSelectDir: (path: string) => Promise<SelectResult> | SelectResult;
+    onToggleFavorite: (path: string, name?: string) => Promise<SelectResult> | SelectResult;
+    onRenameFavorite: (item: DirFavorite, newName: string) => Promise<SelectResult> | SelectResult;
+    onDeleteFavorite: (id: number) => Promise<SelectResult> | SelectResult;
   }
 
-  let { shellKind, onClose, onSelect }: Props = $props();
+  let {
+    favorites,
+    onClose,
+    onSelectDir,
+    onToggleFavorite,
+    onRenameFavorite,
+    onDeleteFavorite,
+  }: Props = $props();
 
   let query = $state('');
   let hits = $state<DirHit[]>([]);
   let selectedIndex = $state(0);
   let loading = $state(false);
+  let selecting = $state(false);
   let errorMsg = $state<string | null>(null);
   let inputEl = $state<HTMLInputElement | undefined>();
   let listEl = $state<HTMLDivElement | undefined>();
 
+  let editingFavId = $state<number | null>(null);
+  let editingName = $state('');
+  let renameCancelled = false;
+
   let requestSeq = 0;
+  let mounted = true;
+
+  let favoriteKeys = $derived(new Set(favorites.map((fav) => normalizePathKey(fav.path))));
+
+  let filteredFavorites = $derived.by((): DirFavorite[] => {
+    const q = query.trim().toLowerCase();
+    if (!q) return favorites;
+    return favorites.filter(
+      (fav) => fav.name.toLowerCase().includes(q) || fav.path.toLowerCase().includes(q),
+    );
+  });
+
+  let filteredRecent = $derived.by((): DirHit[] => {
+    return hits.filter((hit) => !favoriteKeys.has(normalizePathKey(hit.path)));
+  });
+
+  let displayRows = $derived.by((): DisplayRow[] => {
+    const rows: DisplayRow[] = [];
+    for (const fav of filteredFavorites) {
+      rows.push({ kind: 'favorite', key: `fav:${fav.id ?? fav.path}`, fav });
+    }
+    for (const hit of filteredRecent) {
+      rows.push({ kind: 'recent', key: `rec:${hit.path}`, hit });
+    }
+    return rows;
+  });
 
   async function fetchResults(nextQuery: string) {
     const seq = ++requestSeq;
@@ -28,15 +76,13 @@
 
     try {
       const results = await dirsSearch({ query: nextQuery, limit: 50 });
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq || !mounted) return;
       hits = results;
-      selectedIndex = 0;
-      scrollSelectedIntoView();
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq || !mounted) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (seq === requestSeq) {
+      if (seq === requestSeq && mounted) {
         loading = false;
       }
     }
@@ -44,6 +90,15 @@
 
   $effect(() => {
     void fetchResults(query);
+  });
+
+  $effect(() => {
+    const len = displayRows.length;
+    if (len === 0) {
+      selectedIndex = 0;
+    } else if (selectedIndex >= len) {
+      selectedIndex = len - 1;
+    }
   });
 
   function scrollSelectedIntoView() {
@@ -54,22 +109,88 @@
   }
 
   function moveSelection(delta: number) {
-    if (hits.length === 0) return;
-    selectedIndex = (selectedIndex + delta + hits.length) % hits.length;
+    if (displayRows.length === 0) return;
+    selectedIndex = (selectedIndex + delta + displayRows.length) % displayRows.length;
     scrollSelectedIntoView();
   }
 
-  function selectHit(hit: DirHit) {
-    const result = buildCdCommand(hit.path, shellKind);
-    if (!result.ok) {
-      errorMsg = result.reason;
-      return;
-    }
+  async function selectPath(path: string) {
+    if (selecting) return;
+    selecting = true;
     errorMsg = null;
-    onSelect(result.command);
+    try {
+      const result = await onSelectDir(path);
+      if (!result.ok && mounted) {
+        errorMsg = result.reason;
+        selecting = false;
+      }
+    } catch (err) {
+      if (mounted) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+        selecting = false;
+      }
+    }
+  }
+
+  function focusAndSelect(node: HTMLInputElement) {
+    node.focus();
+    node.select();
+  }
+
+  function startRename(fav: DirFavorite) {
+    if (fav.id === null) return;
+    renameCancelled = false;
+    editingFavId = fav.id;
+    editingName = fav.name;
+  }
+
+  async function commitRename(fav: DirFavorite) {
+    if (fav.id === null || editingFavId !== fav.id) return;
+    const shouldSave = !renameCancelled;
+    const nextName = editingName.trim();
+    editingFavId = null;
+    editingName = '';
+    renameCancelled = false;
+    if (shouldSave && nextName.length > 0 && nextName !== fav.name) {
+      await runFavoriteAction(() => onRenameFavorite(fav, nextName));
+    }
+    await tick();
+    inputEl?.focus();
+  }
+
+  function cancelRename() {
+    renameCancelled = true;
+    editingFavId = null;
+    editingName = '';
+    inputEl?.focus();
+  }
+
+  export function handleEscape(): boolean {
+    if (editingFavId !== null) {
+      cancelRename();
+      return true;
+    }
+    return false;
+  }
+
+  async function runFavoriteAction(fn: () => Promise<SelectResult> | SelectResult) {
+    errorMsg = null;
+    try {
+      const result = await fn();
+      if (!result.ok && mounted) {
+        errorMsg = result.reason;
+      }
+    } catch (err) {
+      if (mounted) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent) {
+    if (editingFavId !== null) {
+      return;
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       moveSelection(1);
@@ -78,9 +199,10 @@
       moveSelection(-1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const selected = hits[selectedIndex];
-      if (selected) {
-        selectHit(selected);
+      const row = displayRows[selectedIndex];
+      if (row) {
+        const target = row.kind === 'favorite' ? row.fav.path : row.hit.path;
+        void selectPath(target);
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -90,7 +212,12 @@
   }
 
   onMount(() => {
+    mounted = true;
     inputEl?.focus();
+  });
+
+  onDestroy(() => {
+    mounted = false;
   });
 </script>
 
@@ -103,17 +230,20 @@
     }
   }}
 >
-  <div class="overlay-card" role="dialog" aria-modal="true" aria-label="常用目录跳转">
+  <div class="overlay-card" role="dialog" aria-modal="true" aria-label="目录跳转与收藏">
     <div class="overlay-header">
       <span class="overlay-badge">Ctrl+Shift+G</span>
       <input
         type="text"
         class="overlay-input"
-        placeholder="搜索常用目录..."
+        placeholder="搜索收藏或常用目录..."
         bind:this={inputEl}
         bind:value={query}
+        oninput={() => {
+          selectedIndex = 0;
+        }}
         onkeydown={handleKeyDown}
-        aria-label="搜索常用目录"
+        aria-label="搜索收藏或常用目录"
         autocomplete="off"
         spellcheck="false"
       />
@@ -124,38 +254,139 @@
       <div class="overlay-error" role="alert">{errorMsg}</div>
     {/if}
 
-    <div class="overlay-list" role="listbox" aria-label="常用目录列表" bind:this={listEl}>
-      {#if hits.length === 0}
-        <div class="empty-state">{loading ? '搜索中...' : '暂无匹配的常用目录'}</div>
+    <div class="overlay-list" role="listbox" aria-label="目录列表" bind:this={listEl}>
+      {#if displayRows.length === 0}
+        <div class="empty-state">{loading ? '搜索中...' : '暂无匹配的收藏或常用目录'}</div>
       {:else}
-        {#each hits as hit, idx (hit.path)}
-          <div
-            class={['result-row', idx === selectedIndex && 'selected']}
-            role="option"
-            aria-selected={idx === selectedIndex}
-            data-index={idx}
-            tabindex="-1"
-            onmouseenter={() => {
-              selectedIndex = idx;
-            }}
-            onclick={() => selectHit(hit)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') selectHit(hit);
-            }}
-          >
-            <div class="result-path" title={hit.path}>{hit.path}</div>
-            <div class="result-meta">
-              <span class="meta-pill">×{hit.visitCount}</span>
-              <span class="meta-time">{formatRelativeTime(hit.lastVisit)}</span>
+        {#if filteredFavorites.length > 0}
+          <div class="section-label">★ 收藏文件夹</div>
+          {#each filteredFavorites as fav, idx (fav.id ?? fav.path)}
+            <div
+              class={['result-row', idx === selectedIndex && 'selected']}
+              role="option"
+              aria-selected={idx === selectedIndex}
+              data-index={idx}
+              tabindex="-1"
+              onmouseenter={() => {
+                selectedIndex = idx;
+              }}
+              onclick={() => {
+                if (editingFavId !== fav.id) {
+                  void selectPath(fav.path);
+                }
+              }}
+              onkeydown={(e) => {
+                if (e.target === e.currentTarget && e.key === 'Enter') {
+                  void selectPath(fav.path);
+                }
+              }}
+            >
+              {#if editingFavId === fav.id}
+                <input
+                  type="text"
+                  class="rename-input"
+                  bind:value={editingName}
+                  {@attach focusAndSelect}
+                  aria-label="重命名收藏文件夹"
+                  onclick={(e) => e.stopPropagation()}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' && !e.isComposing) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void commitRename(fav);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRename();
+                    }
+                  }}
+                  onblur={() => void commitRename(fav)}
+                />
+              {:else}
+                <div class="fav-info">
+                  <span class="fav-title">{fav.name}</span>
+                  <span class="fav-path" title={fav.path}>{fav.path}</span>
+                </div>
+              {/if}
+              <div class="result-meta">
+                {#if fav.id !== null}
+                  <button
+                    type="button"
+                    class="row-action-btn"
+                    title="重命名收藏"
+                    aria-label={`重命名收藏 ${fav.name}`}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      startRename(fav);
+                    }}
+                  >
+                    ✎
+                  </button>
+                  <button
+                    type="button"
+                    class="row-action-btn remove"
+                    title="取消收藏"
+                    aria-label={`取消收藏 ${fav.name}`}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      const id = fav.id;
+                      if (id !== null) void runFavoriteAction(() => onDeleteFavorite(id));
+                    }}
+                  >
+                    ×
+                  </button>
+                {/if}
+              </div>
             </div>
-          </div>
-        {/each}
+          {/each}
+        {/if}
+
+        {#if filteredRecent.length > 0}
+          <div class="section-label">常用目录（自动统计）</div>
+          {#each filteredRecent as hit, rIdx (hit.path)}
+            <div
+              class={['result-row', filteredFavorites.length + rIdx === selectedIndex && 'selected']}
+              role="option"
+              aria-selected={filteredFavorites.length + rIdx === selectedIndex}
+              data-index={filteredFavorites.length + rIdx}
+              tabindex="-1"
+              onmouseenter={() => {
+                selectedIndex = filteredFavorites.length + rIdx;
+              }}
+              onclick={() => void selectPath(hit.path)}
+              onkeydown={(e) => {
+                if (e.target === e.currentTarget && e.key === 'Enter') {
+                  void selectPath(hit.path);
+                }
+              }}
+            >
+              <div class="result-path" title={hit.path}>{hit.path}</div>
+              <div class="result-meta">
+                <span class="meta-pill">×{hit.visitCount}</span>
+                <span class="meta-time">{formatRelativeTime(hit.lastVisit)}</span>
+                <button
+                  type="button"
+                  class="row-action-btn star"
+                  title="收藏此目录"
+                  aria-label={`收藏 ${hit.path}`}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    void runFavoriteAction(() => onToggleFavorite(hit.path));
+                  }}
+                >
+                  ☆
+                </button>
+              </div>
+            </div>
+          {/each}
+        {/if}
       {/if}
     </div>
 
     <div class="overlay-footer">
       <span>↑↓ 选择</span>
       <span>Enter 跳转</span>
+      <span>☆/× 收藏管理</span>
       <span>Esc 关闭</span>
     </div>
   </div>
@@ -175,7 +406,7 @@
   }
 
   .overlay-card {
-    width: min(640px, calc(100vw - 32px));
+    width: min(660px, calc(100vw - 32px));
     max-height: min(72vh, 520px);
     display: flex;
     flex-direction: column;
@@ -256,6 +487,13 @@
     padding: 4px;
   }
 
+  .section-label {
+    padding: 6px 10px 3px;
+    font-size: 11px;
+    color: var(--fg-muted);
+    letter-spacing: 0.02em;
+  }
+
   .empty-state {
     padding: 28px 16px;
     text-align: center;
@@ -267,8 +505,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 8px 10px;
+    gap: 10px;
+    padding: 7px 10px;
     border-left: 2px solid transparent;
     border-radius: 6px;
     cursor: pointer;
@@ -278,6 +516,45 @@
   .result-row.selected {
     background-color: rgba(45, 212, 191, 0.12);
     border-left-color: var(--accent);
+  }
+
+  .fav-info {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .fav-title {
+    color: var(--fg);
+    font-size: 13px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .fav-path {
+    color: var(--fg-muted);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rename-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-size: 12.5px;
+    outline: none;
   }
 
   .result-path {
@@ -295,7 +572,7 @@
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     font-size: 11.5px;
     color: var(--fg-muted);
   }
@@ -303,6 +580,38 @@
   .meta-pill {
     color: var(--accent-alt);
     font-family: var(--font-mono);
+  }
+
+  .row-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .row-action-btn:hover {
+    background-color: var(--bg-elevated);
+    border-color: var(--border);
+    color: var(--fg);
+  }
+
+  .row-action-btn.star:hover {
+    color: var(--accent);
+    border-color: rgba(45, 212, 191, 0.45);
+  }
+
+  .row-action-btn.remove:hover {
+    color: var(--danger);
+    border-color: rgba(239, 68, 68, 0.45);
   }
 
   .overlay-footer {

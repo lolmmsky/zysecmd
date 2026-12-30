@@ -9,6 +9,9 @@
   import {
     appBootstrap,
     appQuitNow,
+    dirFavoritesDelete,
+    dirFavoritesToggle,
+    dirFavoritesUpsert,
     fsResolveDir,
     historyRecordBestEffort,
     layoutSave,
@@ -21,13 +24,14 @@
     windowHideToTray,
     windowNew,
     type AppConfig,
+    type DirFavorite,
     type Favorite,
     type RestoreSessionMode,
     type ShellProfile,
   } from './ipc';
   import { resolveAction } from './keymap';
   import PaneView from './layout/PaneView.svelte';
-  import { windowsPathToWsl } from './layout/pathUtils';
+  import { normalizePathKey, windowsPathToWsl } from './layout/pathUtils';
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
   import type CommandPaletteType from './overlays/CommandPalette.svelte';
@@ -173,6 +177,7 @@
   let launchConfigsRef = $state<ReturnType<typeof LaunchConfigsType> | undefined>();
   let historyOpen = $state(false);
   let dirJumpOpen = $state(false);
+  let dirJumpRef = $state<ReturnType<typeof DirJumpType> | undefined>();
   let dirBrowserOpen = $state(false);
   let favoritesOpen = $state(false);
   let favoritesRef = $state<ReturnType<typeof FavoritesType> | undefined>();
@@ -182,6 +187,7 @@
   let loadingOverlay = $state<OverlayKind | null>(null);
 
   let pendingClose = $state<PendingClose | null>(null);
+  let dirFavorites = $state<DirFavorite[]>([]);
 
   const paneMap = new Map<string, TerminalPane>();
   const customTitles = new Set<string>();
@@ -212,6 +218,13 @@
       return findLeaf(activeTab.root, activeTab.zoomedPaneId) ?? activeTab.root;
     }
     return activeTab.root;
+  });
+
+  let activeCwdIsFavorite = $derived.by(() => {
+    const cwd = activeLeaf?.cwd.trim();
+    if (!cwd) return false;
+    const key = normalizePathKey(cwd);
+    return dirFavorites.some((fav) => normalizePathKey(fav.path) === key);
   });
 
   function makeId(prefix: string): string {
@@ -893,11 +906,76 @@
     sendCommandToActivePane(command, execute);
   }
 
-  function handleDirSelect(cdCommand: string) {
-    const pane = getActivePane();
+  type DirActionResult = { ok: true } | { ok: false; reason: string };
+
+  async function handleToggleDirFavorite(
+    path: string,
+    name?: string,
+  ): Promise<DirActionResult> {
+    const trimmed = path.trim();
+    if (!trimmed) {
+      return { ok: false, reason: '目录路径为空' };
+    }
+    try {
+      const result = await dirFavoritesToggle(trimmed, name ?? null);
+      if (result) {
+        const key = normalizePathKey(result.path);
+        const filtered = dirFavorites.filter((f) => normalizePathKey(f.path) !== key);
+        dirFavorites = [...filtered, result].sort(
+          (a, b) => a.sortOrder - b.sortOrder || (a.id ?? 0) - (b.id ?? 0),
+        );
+        showTransientStatus(`已收藏目录：${result.name}`);
+      } else {
+        const key = normalizePathKey(trimmed);
+        dirFavorites = dirFavorites.filter((f) => normalizePathKey(f.path) !== key);
+        showTransientStatus('已取消收藏目录');
+      }
+      return { ok: true };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      showTransientStatus(reason);
+      return { ok: false, reason };
+    }
+  }
+
+  async function handleRenameDirFavorite(
+    item: DirFavorite,
+    newName: string,
+  ): Promise<DirActionResult> {
+    const trimmed = newName.trim();
+    if (!trimmed || item.id === null) {
+      return { ok: false, reason: '收藏名称不能为空' };
+    }
+    try {
+      const updated = await dirFavoritesUpsert({ ...item, name: trimmed });
+      dirFavorites = dirFavorites
+        .map((f) => (f.id === updated.id ? updated : f))
+        .sort((a, b) => a.sortOrder - b.sortOrder || (a.id ?? 0) - (b.id ?? 0));
+      showTransientStatus(`已重命名收藏：${updated.name}`);
+      return { ok: true };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      showTransientStatus(reason);
+      return { ok: false, reason };
+    }
+  }
+
+  async function handleDeleteDirFavorite(id: number): Promise<DirActionResult> {
+    try {
+      await dirFavoritesDelete(id);
+      dirFavorites = dirFavorites.filter((f) => f.id !== id);
+      showTransientStatus('已取消收藏目录');
+      return { ok: true };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      showTransientStatus(reason);
+      return { ok: false, reason };
+    }
+  }
+
+  function handlePaletteSelectDir(path: string) {
     closeOverlays(true);
-    if (!pane) return;
-    pane.sendInput(cdCommand);
+    void navigateActivePaneToDir(path);
   }
 
   async function navigateActivePaneToDirDetailed(
@@ -1519,8 +1597,17 @@
       return;
     }
 
+    if (dirJumpOpen && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!dirJumpRef?.handleEscape()) {
+        closeOverlays(true);
+      }
+      return;
+    }
+
     if (
-      (commandPaletteOpen || historyOpen || dirJumpOpen || dirBrowserOpen || loadingOverlay !== null) &&
+      (commandPaletteOpen || historyOpen || dirBrowserOpen || loadingOverlay !== null) &&
       e.key === 'Escape'
     ) {
       e.preventDefault();
@@ -1804,6 +1891,7 @@
           windowFocused = false;
         }
         detectedProfiles = boot.profiles;
+        dirFavorites = boot.dirFavorites ?? [];
         if (!appConfig) {
           applyConfig(boot.config);
         }
@@ -2051,8 +2139,10 @@
       profile={activeLeaf.profile}
       visible={showStatusBar}
       zoomed={activeTab?.zoomedPaneId !== null && activeTab?.zoomedPaneId !== undefined}
+      isFavorite={activeCwdIsFavorite}
       onNavigateDir={navigateActivePaneToDir}
       onOpenBrowser={() => toggleDirBrowser()}
+      onToggleFavorite={() => activeLeaf && void handleToggleDirFavorite(activeLeaf.cwd)}
       onEditDone={() => activeTab && focusLeaf(activeTab.activePaneId)}
     />
   {/if}
@@ -2065,6 +2155,7 @@
       onNewTabProfile={handlePaletteNewTabProfile}
       onOpenFavorite={handlePaletteOpenFavorite}
       onOpenLaunchConfig={handlePaletteOpenLaunchConfig}
+      onSelectDir={handlePaletteSelectDir}
     />
   {/if}
 
@@ -2088,9 +2179,17 @@
 
   {#if dirJumpOpen && activeLeaf && DirJumpComp}
     <DirJumpComp
-      shellKind={resolveProfileShellKind(activeLeaf.profile)}
+      bind:this={dirJumpRef}
+      favorites={dirFavorites}
       onClose={() => closeOverlays(true)}
-      onSelect={handleDirSelect}
+      onSelectDir={async (path) => {
+        const result = await navigateActivePaneToDirDetailed(path);
+        if (result.ok) closeOverlays(true);
+        return result;
+      }}
+      onToggleFavorite={handleToggleDirFavorite}
+      onRenameFavorite={handleRenameDirFavorite}
+      onDeleteFavorite={handleDeleteDirFavorite}
     />
   {/if}
 
@@ -2098,11 +2197,14 @@
     <DirBrowserComp
       initialPath={activeLeaf.cwd}
       isWsl={isWslProfile(activeLeaf.profile)}
+      favorites={dirFavorites}
       onSelectDir={async (path) => {
         const result = await navigateActivePaneToDirDetailed(path);
         if (result.ok) closeOverlays(true);
         return result;
       }}
+      onToggleFavorite={handleToggleDirFavorite}
+      onDeleteFavorite={handleDeleteDirFavorite}
       onClose={() => closeOverlays(true)}
     />
   {/if}

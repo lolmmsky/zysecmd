@@ -41,6 +41,14 @@ CREATE TABLE IF NOT EXISTS favorites (
   sort_order  INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS dir_favorites (
+  id         INTEGER PRIMARY KEY,
+  name       TEXT    NOT NULL,
+  path       TEXT    NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS layouts (
   name        TEXT    PRIMARY KEY,
   json        TEXT    NOT NULL,
@@ -155,6 +163,7 @@ mod tests {
             "idx_runs_started",
             "commands",
             "dirs",
+            "dir_favorites",
             "favorites",
             "layouts",
         ] {

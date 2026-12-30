@@ -1,17 +1,35 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { fsListDir, fsResolveDir, type DirEntryInfo, type DirListing } from '../ipc';
+  import {
+    fsListDir,
+    fsResolveDir,
+    type DirEntryInfo,
+    type DirFavorite,
+    type DirListing,
+  } from '../ipc';
+  import { normalizePathKey } from '../layout/pathUtils';
+
+  type ActionResult = { ok: true } | { ok: false; reason: string };
 
   interface Props {
     initialPath: string;
     isWsl?: boolean;
-    onSelectDir: (
-      path: string,
-    ) => Promise<{ ok: true } | { ok: false; reason: string }> | { ok: true } | { ok: false; reason: string };
+    favorites?: DirFavorite[];
+    onSelectDir: (path: string) => Promise<ActionResult> | ActionResult;
+    onToggleFavorite?: (path: string, name?: string) => Promise<ActionResult> | ActionResult;
+    onDeleteFavorite?: (id: number) => Promise<ActionResult> | ActionResult;
     onClose: () => void;
   }
 
-  let { initialPath, isWsl = false, onSelectDir, onClose }: Props = $props();
+  let {
+    initialPath,
+    isWsl = false,
+    favorites = [],
+    onSelectDir,
+    onToggleFavorite,
+    onDeleteFavorite,
+    onClose,
+  }: Props = $props();
 
   let listing = $state<DirListing | null>(null);
   let pathDraft = $state('');
@@ -27,6 +45,11 @@
   let listEl = $state<HTMLDivElement | undefined>();
 
   let isWslLinuxPath = $derived(isWsl && initialPath.trim().startsWith('/'));
+
+  let favoriteKeys = $derived(new Set(favorites.map((fav) => normalizePathKey(fav.path))));
+  let currentIsFavorite = $derived(
+    listing ? favoriteKeys.has(normalizePathKey(listing.currentPath)) : false,
+  );
 
   let filteredEntries = $derived.by((): DirEntryInfo[] => {
     const entries = listing?.entries ?? [];
@@ -109,6 +132,20 @@
       if (seq !== requestSeq || !mounted) return;
       errorMsg = err instanceof Error ? err.message : String(err);
       loading = false;
+    }
+  }
+
+  async function runFavoriteAction(fn: () => Promise<ActionResult> | ActionResult) {
+    errorMsg = null;
+    try {
+      const result = await fn();
+      if (!result.ok && mounted) {
+        errorMsg = result.reason;
+      }
+    } catch (err) {
+      if (mounted) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -269,6 +306,45 @@
       </button>
     </div>
 
+    {#if favorites.length > 0}
+      <div class="favorites-row" role="group" aria-label="收藏的文件夹">
+        <span class="favorites-label">收藏</span>
+        <div class="favorites-pills">
+          {#each favorites as fav (fav.id ?? fav.path)}
+            <div class="fav-pill">
+              <button
+                type="button"
+                class="fav-pill-btn"
+                title={fav.path}
+                disabled={selecting}
+                onclick={() => void handleSelect(fav.path)}
+              >
+                <span class="fav-star" aria-hidden="true">★</span>
+                <span class="fav-name">{fav.name}</span>
+              </button>
+              {#if fav.id !== null && onDeleteFavorite}
+                <button
+                  type="button"
+                  class="fav-remove-btn"
+                  title={`取消收藏 ${fav.name}`}
+                  aria-label={`取消收藏 ${fav.name}`}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    const id = fav.id;
+                    if (id !== null && onDeleteFavorite) {
+                      void runFavoriteAction(() => onDeleteFavorite(id));
+                    }
+                  }}
+                >
+                  ×
+                </button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
     {#if isWslLinuxPath}
       <div class="wsl-hint" role="note">
         WSL Linux 路径可直接在底部地址栏编辑输入；下方为本机 Windows 盘符浏览
@@ -301,6 +377,23 @@
       >
         前往
       </button>
+      {#if onToggleFavorite}
+        <button
+          type="button"
+          class={['go-btn', 'star-btn', currentIsFavorite && 'favorited']}
+          disabled={!listing}
+          title={currentIsFavorite ? '取消收藏此目录' : '收藏此目录'}
+          aria-label={currentIsFavorite ? '取消收藏此目录' : '收藏此目录'}
+          onclick={() => {
+            if (listing && onToggleFavorite) {
+              const target = listing.currentPath;
+              void runFavoriteAction(() => onToggleFavorite(target));
+            }
+          }}
+        >
+          {currentIsFavorite ? '★' : '☆'}
+        </button>
+      {/if}
     </div>
 
     <div class="filter-row">
@@ -528,6 +621,108 @@
     background-color: var(--bg-elevated);
     color: var(--accent-alt);
     font-size: 11.5px;
+  }
+
+  .favorites-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    background-color: var(--bg);
+    overflow: hidden;
+  }
+
+  .favorites-label {
+    flex: 0 0 auto;
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+
+  .favorites-pills {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    min-width: 0;
+  }
+
+  .favorites-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .fav-pill {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    max-width: 180px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background-color: var(--bg-elevated);
+    overflow: hidden;
+  }
+
+  .fav-pill:hover {
+    border-color: var(--accent);
+  }
+
+  .fav-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 6px 0 7px;
+    border: none;
+    background: transparent;
+    color: var(--fg);
+    font-size: 11.5px;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .fav-star {
+    color: var(--accent);
+    font-size: 10.5px;
+    flex-shrink: 0;
+  }
+
+  .fav-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .fav-remove-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .fav-remove-btn:hover {
+    color: var(--danger);
+    background-color: rgba(239, 68, 68, 0.14);
+  }
+
+  .star-btn {
+    width: 30px;
+    padding: 0;
+    font-size: 13px;
+  }
+
+  .star-btn.favorited {
+    color: var(--accent);
+    border-color: rgba(45, 212, 191, 0.45);
   }
 
   .path-row {

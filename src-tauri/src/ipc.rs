@@ -7,8 +7,8 @@ use crate::pty::manager::{PtyManager, SpawnResult};
 use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEvent};
 use crate::shell::{ShellKind, ShellProfile};
 use crate::store::{
-    now_unix_ms, DirHit, DirStore, Favorite, FavoritesStore, HistoryHit, HistoryStore,
-    LayoutSummary, LayoutsStore, PrivacyFilter, LAST_SESSION_KEY,
+    now_unix_ms, DirFavorite, DirFavoritesStore, DirHit, DirStore, Favorite, FavoritesStore,
+    HistoryHit, HistoryStore, LayoutSummary, LayoutsStore, PrivacyFilter, LAST_SESSION_KEY,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -35,6 +35,7 @@ pub struct AppBootstrapPayload {
     pub bootstrap: Option<WindowBootstrap>,
     pub layout_json: Option<String>,
     pub start_hidden: bool,
+    pub dir_favorites: Vec<DirFavorite>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +57,7 @@ pub struct AppState {
     pub window_bootstrap: Mutex<HashMap<String, WindowBootstrap>>,
     pub history_store: HistoryStore,
     pub dir_store: DirStore,
+    pub dir_favorites_store: DirFavoritesStore,
     pub favorites_store: FavoritesStore,
     pub layouts_store: LayoutsStore,
     pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
@@ -266,6 +268,32 @@ pub fn favorites_delete(state: State<'_, AppState>, id: i64) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub fn dir_favorites_list(state: State<'_, AppState>) -> AppResult<Vec<DirFavorite>> {
+    state.dir_favorites_store.list()
+}
+
+#[tauri::command]
+pub fn dir_favorites_upsert(state: State<'_, AppState>, item: DirFavorite) -> AppResult<DirFavorite> {
+    state.dir_favorites_store.upsert(item, now_unix_ms())
+}
+
+#[tauri::command]
+pub fn dir_favorites_toggle(
+    state: State<'_, AppState>,
+    path: String,
+    name: Option<String>,
+) -> AppResult<Option<DirFavorite>> {
+    state
+        .dir_favorites_store
+        .toggle(&path, name.as_deref(), now_unix_ms())
+}
+
+#[tauri::command]
+pub fn dir_favorites_delete(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.dir_favorites_store.delete(id)
+}
+
+#[tauri::command]
 pub fn layout_save(state: State<'_, AppState>, name: String, json: String) -> AppResult<()> {
     state.layouts_store.save(&name, &json, now_unix_ms())
 }
@@ -363,12 +391,21 @@ pub fn app_bootstrap(
         false
     };
 
+    let dir_favorites = match state.dir_favorites_store.list() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("failed to preload dir_favorites: {err}");
+            Vec::new()
+        }
+    };
+
     Ok(AppBootstrapPayload {
         config,
         profiles,
         bootstrap,
         layout_json,
         start_hidden,
+        dir_favorites,
     })
 }
 
