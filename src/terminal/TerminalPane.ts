@@ -43,6 +43,7 @@ export class TerminalPane {
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private syncRaf: number | null = null;
   private dataDisposable: IDisposable | null = null;
+  private scrollDisposable: IDisposable | null = null;
   private unlistenExit: UnlistenFn | null = null;
   private unlistenCwd: UnlistenFn | null = null;
 
@@ -51,6 +52,9 @@ export class TerminalPane {
   private paneId: string | null = null;
   private lastCols = 0;
   private lastRows = 0;
+  private lastViewportY = 0;
+  private wasAtBottom = true;
+  private needsScrollRestore = false;
   private active = true;
   private opened = false;
   private mountPromise: Promise<void> | null = null;
@@ -168,6 +172,13 @@ export class TerminalPane {
         }
       });
 
+      this.scrollDisposable = this.term.onScroll((viewportY) => {
+        if (!this.disposed && this.hostEl.isConnected && !this.needsScrollRestore) {
+          this.lastViewportY = viewportY;
+          this.wasAtBottom = viewportY >= this.term.buffer.active.baseY;
+        }
+      });
+
       this.resizeObserver = new ResizeObserver(() => {
         this.scheduleResize();
       });
@@ -233,6 +244,10 @@ export class TerminalPane {
     this.active = active;
 
     if (!active) {
+      if (this.opened && !this.needsScrollRestore) {
+        this.recordScrollState();
+        this.needsScrollRestore = true;
+      }
       this.disposeWebglAddon();
       return;
     }
@@ -240,6 +255,12 @@ export class TerminalPane {
     if (changed || (this.opened && !this.webglAddon)) {
       this.scheduleSyncAndWebgl();
     }
+  }
+
+  notifyDetached(): void {
+    if (this.disposed || !this.opened) return;
+    this.recordScrollState();
+    this.needsScrollRestore = true;
   }
 
   notifyAttached(): void {
@@ -336,6 +357,9 @@ export class TerminalPane {
     this.dataDisposable?.dispose();
     this.dataDisposable = null;
 
+    this.scrollDisposable?.dispose();
+    this.scrollDisposable = null;
+
     this.unlistenExit?.();
     this.unlistenExit = null;
 
@@ -411,6 +435,14 @@ export class TerminalPane {
     }
   }
 
+  private recordScrollState(): void {
+    const buf = this.term.buffer.active;
+    if (this.hostEl.isConnected) {
+      this.lastViewportY = buf.viewportY;
+      this.wasAtBottom = buf.viewportY >= buf.baseY;
+    }
+  }
+
   private scheduleSyncAndWebgl(): void {
     if (this.disposed) return;
     if (this.syncRaf !== null) {
@@ -419,10 +451,23 @@ export class TerminalPane {
     this.syncRaf = requestAnimationFrame(() => {
       this.syncRaf = null;
       if (this.disposed || !this.active || !this.hasVisibleSize()) return;
-      const loaded = this.loadWebglAddon();
+      const shouldRestoreScroll = this.needsScrollRestore;
+      const savedViewportY = this.lastViewportY;
+      const savedAtBottom = this.wasAtBottom;
+
+      this.loadWebglAddon();
       this.syncSize();
-      if (loaded && this.term.rows > 0) {
-        this.term.refresh(0, this.term.rows - 1);
+      if (this.term.rows > 0) {
+        this.term.refresh(0, Math.max(0, this.term.rows - 1));
+      }
+      if (shouldRestoreScroll) {
+        if (savedAtBottom) {
+          this.term.scrollToBottom();
+        } else {
+          this.term.scrollToLine(Math.min(savedViewportY, this.term.buffer.active.baseY));
+        }
+        this.needsScrollRestore = false;
+        this.recordScrollState();
       }
     });
   }

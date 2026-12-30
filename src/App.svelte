@@ -175,7 +175,8 @@
   function setTabPanesActive(tab: TabState | null | undefined, active: boolean) {
     if (!tab) return;
     for (const leaf of listLeaves(tab.root)) {
-      paneMap.get(leaf.id)?.setActive(active);
+      const isVisible = active && (!tab.zoomedPaneId || leaf.id === tab.zoomedPaneId);
+      paneMap.get(leaf.id)?.setActive(isVisible);
     }
   }
 
@@ -208,11 +209,16 @@
         if (!pane) return;
 
         if (pane.hostEl.parentElement !== slot) {
+          if (pane.hostEl.parentElement !== null) {
+            pane.notifyDetached();
+          }
           slot.appendChild(pane.hostEl);
         }
 
         const isInActiveTab =
-          activeTab !== null && findLeaf(activeTab.root, leafId) !== null;
+          activeTab !== null &&
+          findLeaf(activeTab.root, leafId) !== null &&
+          (!activeTab.zoomedPaneId || activeTab.zoomedPaneId === leafId);
         pane.setActive(isInActiveTab);
 
         if (!pane.isMounted()) {
@@ -229,11 +235,24 @@
 
         return () => {
           if (pane.hostEl.parentElement === slot) {
+            pane.notifyDetached();
             slot.removeChild(pane.hostEl);
           }
         };
       });
     };
+  }
+
+  function onActiveLeafChanged(prevLeafId: string | null) {
+    if (!searchOpen) return;
+    if (prevLeafId) {
+      paneMap.get(prevLeafId)?.clearSearch();
+    }
+    if (searchQuery.length > 0) {
+      runSearch('next');
+    } else {
+      searchMatchFound = null;
+    }
   }
 
   function closeSearch(refocus = true) {
@@ -335,12 +354,15 @@
       return;
     }
 
+    const prevLeafId = activeTab.activePaneId;
     tabs[idx] = {
       ...activeTab,
       root: nextRoot,
       activePaneId: newLeaf.id,
       zoomedPaneId: null,
     };
+    setTabPanesActive(tabs[idx], true);
+    onActiveLeafChanged(prevLeafId);
     focusLeaf(newLeaf.id);
   }
 
@@ -348,7 +370,9 @@
     if (!activeTab || activeTab.activePaneId === leafId) return;
     const idx = tabs.findIndex((t) => t.id === activeTab.id);
     if (idx < 0) return;
+    const prevLeafId = activeTab.activePaneId;
     tabs[idx] = { ...activeTab, activePaneId: leafId };
+    onActiveLeafChanged(prevLeafId);
     focusLeaf(leafId);
   }
 
@@ -368,7 +392,13 @@
     if (nextId === activeTab.activePaneId) return;
     const idx = tabs.findIndex((t) => t.id === activeTab.id);
     if (idx < 0) return;
+    const prevLeafId = activeTab.activePaneId;
+    const clearedZoom = activeTab.zoomedPaneId !== null;
     tabs[idx] = { ...activeTab, activePaneId: nextId, zoomedPaneId: null };
+    if (clearedZoom) {
+      setTabPanesActive(tabs[idx], true);
+    }
+    onActiveLeafChanged(prevLeafId);
     focusLeaf(nextId);
   }
 
@@ -389,6 +419,7 @@
     const nextZoom =
       activeTab.zoomedPaneId === activeTab.activePaneId ? null : activeTab.activePaneId;
     tabs[idx] = { ...activeTab, zoomedPaneId: nextZoom };
+    setTabPanesActive(tabs[idx], true);
     focusLeaf(activeTab.activePaneId);
   }
 
@@ -407,6 +438,9 @@
     closingPanes.add(leafId);
     try {
       const running = await hasRunningProcess(leafId);
+      if (closingTabs.has(tabId)) return;
+      const tab = tabs.find((t) => t.id === tabId);
+      if (!tab || !findLeaf(tab.root, leafId)) return;
       if (running) {
         pendingClose = { kind: 'pane', tabId, leafId };
       } else {
@@ -426,6 +460,7 @@
       const checks = await Promise.all(
         listLeaves(tab.root).map((leaf) => hasRunningProcess(leaf.id)),
       );
+      if (!tabs.some((t) => t.id === tabId)) return;
       if (checks.some(Boolean)) {
         pendingClose = { kind: 'tab', tabId };
       } else {
@@ -446,10 +481,11 @@
       return;
     }
 
+    const activeChanged = tab.activePaneId === leafId;
     disposePane(leafId);
-    const nextActivePaneId =
-      tab.activePaneId === leafId ? listLeaves(nextRoot)[0].id : tab.activePaneId;
-    const nextZoomedPaneId = tab.zoomedPaneId === leafId ? null : tab.zoomedPaneId;
+    const nextActivePaneId = activeChanged ? listLeaves(nextRoot)[0].id : tab.activePaneId;
+    const nextZoomedPaneId =
+      nextRoot.kind !== 'split' || tab.zoomedPaneId === leafId ? null : tab.zoomedPaneId;
 
     tabs[idx] = {
       ...tab,
@@ -459,6 +495,10 @@
     };
 
     if (activeTabId === tabId) {
+      setTabPanesActive(tabs[idx], true);
+      if (activeChanged) {
+        onActiveLeafChanged(null);
+      }
       focusLeaf(nextActivePaneId);
     }
   }
@@ -635,6 +675,16 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    const keyLower = e.key.toLowerCase();
+    if (
+      e.key === 'F5' ||
+      (e.ctrlKey && !e.altKey && !e.metaKey && keyLower === 'r')
+    ) {
+      // Prevent WebView2 from reloading the page and destroying live terminals,
+      // while letting Ctrl+R propagate to xterm/shell until Task 9 handles it.
+      e.preventDefault();
+    }
+
     if (pendingClose !== null) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -707,6 +757,11 @@
       onSelectTab={selectTab}
       onCloseTab={(tabId) => void requestCloseTab(tabId)}
       onRenameTab={renameTab}
+      onRenameDone={() => {
+        if (activeTab) {
+          focusLeaf(activeTab.activePaneId);
+        }
+      }}
       onNewTab={createTab}
       onNewWindow={() => {
         void windowNew().catch((err) => {
@@ -714,6 +769,22 @@
         });
       }}
     />
+  {/if}
+
+  {#if errorMessage && tabs.length > 0}
+    <div class="notice-bar error-bar" role="alert">
+      <span class="notice-text">{errorMessage}</span>
+      <button
+        type="button"
+        class="notice-dismiss"
+        aria-label="关闭错误提示"
+        onclick={() => {
+          errorMessage = null;
+        }}
+      >
+        ×
+      </button>
+    </div>
   {/if}
 
   {#if warning}
@@ -733,7 +804,7 @@
   {/if}
 
   <section class="workspace-area">
-    {#if errorMessage}
+    {#if errorMessage && tabs.length === 0}
       <div class="error-state" role="alert">
         <p>{errorMessage}</p>
       </div>
@@ -856,6 +927,12 @@
     color: #fde68a;
     font-size: 0.8rem;
     flex-shrink: 0;
+  }
+
+  .notice-bar.error-bar {
+    background-color: rgba(69, 10, 10, 0.55);
+    border-bottom-color: rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
   }
 
   .notice-text {

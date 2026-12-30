@@ -9,6 +9,7 @@
     onSelectTab: (tabId: string) => void;
     onCloseTab: (tabId: string) => void;
     onRenameTab: (tabId: string, title: string) => void;
+    onRenameDone?: () => void;
     onNewTab: (profile?: string) => void;
     onNewWindow: () => void;
   }
@@ -20,6 +21,7 @@
     onSelectTab,
     onCloseTab,
     onRenameTab,
+    onRenameDone,
     onNewTab,
     onNewWindow,
   }: Props = $props();
@@ -62,12 +64,14 @@
     if (shouldCommit && nextTitle.length > 0) {
       onRenameTab(tabId, nextTitle);
     }
+    onRenameDone?.();
   }
 
   function cancelRename() {
     editingCancelled = true;
     editingTabId = null;
     editingValue = '';
+    onRenameDone?.();
   }
 
   function toggleMenu() {
@@ -107,11 +111,17 @@
       }
     }
 
+    function handleResize() {
+      closeMenu();
+    }
+
     window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleResize);
     };
   });
 </script>
