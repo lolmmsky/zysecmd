@@ -1,12 +1,12 @@
 import '@xterm/xterm/css/xterm.css';
 import { FitAddon } from '@xterm/addon-fit';
-import { SearchAddon } from '@xterm/addon-search';
+import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type IDisposable } from '@xterm/xterm';
 import type { UnlistenFn } from '@tauri-apps/api/event';
-import { onPtyExit, ptyKill, ptyResize, ptySpawn, ptyWrite } from '../ipc';
+import { onCwd, onPtyExit, ptyKill, ptyResize, ptySpawn, ptyWrite } from '../ipc';
 
 const RESIZE_DEBOUNCE_MS = 50;
 const MAX_PTY_DIM = 32767;
@@ -22,32 +22,54 @@ function clampRows(rows: number): number {
 export interface TerminalPaneOptions {
   profile: string;
   cwd?: string | null;
+  hostEl?: HTMLElement;
+  autoFocus?: boolean;
   onWarning?: (warning: string) => void;
   onExit?: (exitCode: number | null) => void;
+  onCwd?: (cwd: string) => void;
+  shouldClaimKey?: (event: KeyboardEvent) => boolean;
 }
 
 export class TerminalPane {
   readonly term: Terminal;
   readonly fitAddon: FitAddon;
   readonly searchAddon: SearchAddon;
+  readonly hostEl: HTMLElement;
 
   private readonly options: TerminalPaneOptions;
-  private container: HTMLElement | null = null;
   private webglAddon: WebglAddon | null = null;
+  private webglFailed = false;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncRaf: number | null = null;
   private dataDisposable: IDisposable | null = null;
   private unlistenExit: UnlistenFn | null = null;
+  private unlistenCwd: UnlistenFn | null = null;
 
   private writeQueue: Uint8Array[] = [];
   private writing = false;
   private paneId: string | null = null;
   private lastCols = 0;
   private lastRows = 0;
+  private active = true;
+  private opened = false;
+  private mountPromise: Promise<void> | null = null;
   private disposed = false;
 
   constructor(options: TerminalPaneOptions) {
     this.options = options;
+    if (options.hostEl) {
+      this.hostEl = options.hostEl;
+    } else {
+      const el = document.createElement('div');
+      el.className = 'terminal-pane-host';
+      el.style.width = '100%';
+      el.style.height = '100%';
+      el.style.minWidth = '0';
+      el.style.minHeight = '0';
+      this.hostEl = el;
+    }
+
     this.term = new Terminal({
       allowProposedApi: true,
       scrollback: 10000,
@@ -91,15 +113,41 @@ export class TerminalPane {
     this.term.unicode.activeVersion = '11';
     this.term.loadAddon(webLinksAddon);
     this.term.loadAddon(this.searchAddon);
+
+    this.term.attachCustomKeyEventHandler((event) => {
+      if (event.type === 'keydown' && this.options.shouldClaimKey?.(event)) {
+        return false;
+      }
+      return true;
+    });
   }
 
-  async mount(container: HTMLElement): Promise<void> {
+  isMounted(): boolean {
+    return this.mountPromise !== null;
+  }
+
+  async mount(container?: HTMLElement): Promise<void> {
     if (this.disposed) return;
 
-    this.container = container;
+    if (container && this.hostEl.parentElement !== container) {
+      container.appendChild(this.hostEl);
+    }
+
+    if (this.mountPromise) {
+      return this.mountPromise;
+    }
+
+    this.mountPromise = this.doMount();
+    return this.mountPromise;
+  }
+
+  private async doMount(): Promise<void> {
     try {
-      this.term.open(container);
-      this.loadWebglAddon();
+      this.term.open(this.hostEl);
+      this.opened = true;
+      if (this.active && this.hasVisibleSize()) {
+        this.loadWebglAddon();
+      }
 
       if (this.hasVisibleSize()) {
         try {
@@ -123,18 +171,29 @@ export class TerminalPane {
       this.resizeObserver = new ResizeObserver(() => {
         this.scheduleResize();
       });
-      this.resizeObserver.observe(container);
+      this.resizeObserver.observe(this.hostEl);
 
-      const unlisten = await onPtyExit((event) => {
+      const unlistenExit = await onPtyExit((event) => {
         if (!this.disposed && this.paneId !== null && event.paneId === this.paneId) {
           this.options.onExit?.(event.exitCode);
         }
       });
       if (this.disposed) {
-        unlisten();
+        unlistenExit();
         return;
       }
-      this.unlistenExit = unlisten;
+      this.unlistenExit = unlistenExit;
+
+      const unlistenCwd = await onCwd((event) => {
+        if (!this.disposed && this.paneId !== null && event.paneId === this.paneId) {
+          this.options.onCwd?.(event.cwd);
+        }
+      });
+      if (this.disposed) {
+        unlistenCwd();
+        return;
+      }
+      this.unlistenCwd = unlistenCwd;
 
       const result = await ptySpawn(
         this.options.profile,
@@ -159,11 +218,33 @@ export class TerminalPane {
         this.options.onWarning?.(result.warning);
       }
 
-      this.term.focus();
+      if (this.active && (this.options.autoFocus ?? true)) {
+        this.term.focus();
+      }
     } catch (err) {
       this.dispose();
       throw err;
     }
+  }
+
+  setActive(active: boolean): void {
+    if (this.disposed) return;
+    const changed = this.active !== active;
+    this.active = active;
+
+    if (!active) {
+      this.disposeWebglAddon();
+      return;
+    }
+
+    if (changed || (this.opened && !this.webglAddon)) {
+      this.scheduleSyncAndWebgl();
+    }
+  }
+
+  notifyAttached(): void {
+    if (this.disposed) return;
+    this.scheduleSyncAndWebgl();
   }
 
   focus(): void {
@@ -172,94 +253,46 @@ export class TerminalPane {
     }
   }
 
+  hasSelection(): boolean {
+    return !this.disposed && this.term.hasSelection();
+  }
+
+  getSelection(): string {
+    return this.disposed ? '' : this.term.getSelection();
+  }
+
+  paste(text: string): void {
+    if (!this.disposed && text.length > 0) {
+      this.term.paste(text);
+    }
+  }
+
+  findNext(query: string, opts?: ISearchOptions): boolean {
+    if (this.disposed || !query) return false;
+    return this.searchAddon.findNext(query, opts);
+  }
+
+  findPrevious(query: string, opts?: ISearchOptions): boolean {
+    if (this.disposed || !query) return false;
+    return this.searchAddon.findPrevious(query, opts);
+  }
+
+  clearSearch(): void {
+    if (!this.disposed) {
+      this.searchAddon.clearDecorations();
+    }
+  }
+
   getPaneId(): string | null {
     return this.paneId;
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-
-    if (this.resizeTimer !== null) {
-      clearTimeout(this.resizeTimer);
-      this.resizeTimer = null;
-    }
-
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-
-    this.dataDisposable?.dispose();
-    this.dataDisposable = null;
-
-    this.unlistenExit?.();
-    this.unlistenExit = null;
-
-    this.writeQueue.length = 0;
-    this.writing = false;
-
-    const paneId = this.paneId;
-    this.paneId = null;
-    if (paneId) {
-      void ptyKill(paneId).catch(() => {});
-    }
-
-    this.webglAddon?.dispose();
-    this.webglAddon = null;
-    this.container = null;
-
-    this.term.dispose();
-  }
-
-  private hasVisibleSize(): boolean {
-    return (
-      this.container !== null &&
-      this.container.clientWidth > 0 &&
-      this.container.clientHeight > 0
-    );
-  }
-
-  private loadWebglAddon(): void {
-    let webgl: WebglAddon | null = null;
-    try {
-      webgl = new WebglAddon();
-      const instance = webgl;
-      instance.onContextLoss(() => {
-        try {
-          instance.dispose();
-        } catch {
-          // Ignore disposal errors after context loss.
-        }
-        if (this.webglAddon === instance) {
-          this.webglAddon = null;
-        }
-      });
-      this.term.loadAddon(instance);
-      this.webglAddon = instance;
-    } catch {
-      if (webgl) {
-        try {
-          webgl.dispose();
-        } catch {
-          // Ignore disposal errors if activation partially failed.
-        }
-      }
-      this.webglAddon = null;
-    }
-  }
-
-  private scheduleResize(): void {
-    if (this.disposed) return;
-    if (this.resizeTimer !== null) {
-      clearTimeout(this.resizeTimer);
-    }
-    this.resizeTimer = setTimeout(() => {
-      this.resizeTimer = null;
-      this.syncSize();
-    }, RESIZE_DEBOUNCE_MS);
-  }
-
-  private syncSize(): void {
+  syncSize(): void {
     if (this.disposed || !this.hasVisibleSize()) return;
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
     try {
       this.fitAddon.fit();
     } catch {
@@ -281,6 +314,128 @@ export class TerminalPane {
     void ptyResize(this.paneId, cols, rows).catch((err) => {
       console.error('Failed to resize PTY:', err);
     });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+
+    if (this.syncRaf !== null) {
+      cancelAnimationFrame(this.syncRaf);
+      this.syncRaf = null;
+    }
+
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+
+    this.dataDisposable?.dispose();
+    this.dataDisposable = null;
+
+    this.unlistenExit?.();
+    this.unlistenExit = null;
+
+    this.unlistenCwd?.();
+    this.unlistenCwd = null;
+
+    this.writeQueue.length = 0;
+    this.writing = false;
+
+    const paneId = this.paneId;
+    this.paneId = null;
+    if (paneId) {
+      void ptyKill(paneId).catch(() => {});
+    }
+
+    this.disposeWebglAddon();
+    this.hostEl.remove();
+
+    this.term.dispose();
+  }
+
+  private hasVisibleSize(): boolean {
+    return (
+      this.hostEl.isConnected &&
+      this.hostEl.clientWidth > 0 &&
+      this.hostEl.clientHeight > 0
+    );
+  }
+
+  private disposeWebglAddon(): void {
+    if (!this.webglAddon) return;
+    const addon = this.webglAddon;
+    this.webglAddon = null;
+    try {
+      addon.dispose();
+    } catch {
+      // Ignore disposal errors when switching tabs or tearing down.
+    }
+  }
+
+  private loadWebglAddon(): boolean {
+    if (this.disposed || !this.active || !this.opened || this.webglAddon || this.webglFailed) {
+      return false;
+    }
+    let webgl: WebglAddon | null = null;
+    try {
+      webgl = new WebglAddon();
+      const instance = webgl;
+      instance.onContextLoss(() => {
+        try {
+          instance.dispose();
+        } catch {
+          // Ignore disposal errors after context loss.
+        }
+        if (this.webglAddon === instance) {
+          this.webglAddon = null;
+        }
+      });
+      this.term.loadAddon(instance);
+      this.webglAddon = instance;
+      return true;
+    } catch {
+      if (webgl) {
+        try {
+          webgl.dispose();
+        } catch {
+          // Ignore disposal errors if activation partially failed.
+        }
+      }
+      this.webglAddon = null;
+      this.webglFailed = true;
+      return false;
+    }
+  }
+
+  private scheduleSyncAndWebgl(): void {
+    if (this.disposed) return;
+    if (this.syncRaf !== null) {
+      cancelAnimationFrame(this.syncRaf);
+    }
+    this.syncRaf = requestAnimationFrame(() => {
+      this.syncRaf = null;
+      if (this.disposed || !this.active || !this.hasVisibleSize()) return;
+      const loaded = this.loadWebglAddon();
+      this.syncSize();
+      if (loaded && this.term.rows > 0) {
+        this.term.refresh(0, this.term.rows - 1);
+      }
+    });
+  }
+
+  private scheduleResize(): void {
+    if (this.disposed) return;
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer);
+    }
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = null;
+      this.syncSize();
+    }, RESIZE_DEBOUNCE_MS);
   }
 
   private enqueueWrite(bytes: Uint8Array): void {

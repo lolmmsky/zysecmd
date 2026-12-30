@@ -2,17 +2,26 @@ use crate::error::{AppError, AppResult};
 use crate::pty::manager::{PtyManager, SpawnResult};
 use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEvent};
 use crate::shell::ShellProfile;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBootstrap {
+    pub layout_name: Option<String>,
+    pub initial_state: Option<String>,
+}
 
 pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub profiles: RwLock<Vec<ShellProfile>>,
     pub data_dir: PathBuf,
+    pub window_bootstrap: Mutex<HashMap<String, WindowBootstrap>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +130,67 @@ pub fn pty_has_child_process(state: State<'_, AppState>, pane_id: String) -> boo
 #[tauri::command]
 pub fn profiles_list(state: State<'_, AppState>) -> Vec<ShellProfile> {
     state.profiles.read().clone()
+}
+
+pub fn create_app_window(
+    app: &AppHandle,
+    layout_name: Option<String>,
+    initial_state: Option<String>,
+) -> AppResult<()> {
+    let label = format!("win-{}", uuid::Uuid::new_v4().simple());
+    let has_bootstrap = layout_name.is_some() || initial_state.is_some();
+
+    if has_bootstrap {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.window_bootstrap.lock().insert(
+                label.clone(),
+                WindowBootstrap {
+                    layout_name,
+                    initial_state,
+                },
+            );
+        }
+    }
+
+    let window = match WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .title("zysecmd")
+        .inner_size(1100.0, 700.0)
+        .min_inner_size(480.0, 320.0)
+        .build()
+    {
+        Ok(window) => window,
+        Err(err) => {
+            if has_bootstrap {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.window_bootstrap.lock().remove(&label);
+                }
+            }
+            return Err(AppError::Tauri(err.to_string()));
+        }
+    };
+
+    if has_bootstrap {
+        let app_handle = app.clone();
+        let label_for_cleanup = label;
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.window_bootstrap.lock().remove(&label_for_cleanup);
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn window_new(
+    app: AppHandle,
+    layout_name: Option<String>,
+    initial_state: Option<String>,
+) -> AppResult<()> {
+    create_app_window(&app, layout_name, initial_state)
 }
 
 fn emit_shell_event(app: &AppHandle, ctx: SessionEventCtx) {

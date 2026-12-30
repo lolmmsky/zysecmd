@@ -1,46 +1,683 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { profilesList } from './ipc';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { profilesList, ptyHasChildProcess, windowNew, type ShellProfile } from './ipc';
+  import { resolveAction } from './keymap';
+  import PaneView from './layout/PaneView.svelte';
+  import StatusBar from './layout/StatusBar.svelte';
+  import TabBar from './layout/TabBar.svelte';
+  import {
+    adjustActiveSplit,
+    closeLeaf,
+    findLeaf,
+    listLeaves,
+    moveFocus,
+    setSplitRatio,
+    splitLeaf,
+    type FocusDir,
+    type LeafNode,
+    type PaneNode,
+    type SplitDir,
+    type TabState,
+  } from './layout/tree';
   import { TerminalPane } from './terminal/TerminalPane';
 
-  let hostEl = $state<HTMLDivElement | undefined>();
+  type PendingClose =
+    | { kind: 'pane'; tabId: string; leafId: string }
+    | { kind: 'tab'; tabId: string };
+
+  const HANDLED_ACTIONS = new Set([
+    'new_tab',
+    'new_window',
+    'close_pane',
+    'split_right',
+    'split_down',
+    'focus_left',
+    'focus_right',
+    'focus_up',
+    'focus_down',
+    'resize_left',
+    'resize_right',
+    'resize_up',
+    'resize_down',
+    'toggle_zoom',
+    'next_tab',
+    'prev_tab',
+    'tab_1',
+    'tab_2',
+    'tab_3',
+    'tab_4',
+    'tab_5',
+    'tab_6',
+    'tab_7',
+    'tab_8',
+    'tab_9',
+    'copy_or_copy_block',
+    'paste',
+    'find',
+  ]);
+
+  let profiles = $state<ShellProfile[]>([]);
+  let tabs = $state<TabState[]>([]);
+  let activeTabId = $state('');
+  let showStatusBar = $state(true);
   let warning = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
 
+  let searchOpen = $state(false);
+  let searchQuery = $state('');
+  let searchMatchFound = $state<boolean | null>(null);
+  let searchInputEl = $state<HTMLInputElement | undefined>();
+
+  let pendingClose = $state<PendingClose | null>(null);
+
+  const paneMap = new Map<string, TerminalPane>();
+  const customTitles = new Set<string>();
+  const closingTabs = new Set<string>();
+  const closingPanes = new Set<string>();
+
+  let nextIdCounter = 0;
+
+  let activeTab = $derived(tabs.find((t) => t.id === activeTabId) ?? null);
+  let activeLeaf = $derived(
+    activeTab ? findLeaf(activeTab.root, activeTab.activePaneId) : null,
+  );
+  let displayNode = $derived.by((): PaneNode | null => {
+    if (!activeTab) return null;
+    if (activeTab.zoomedPaneId) {
+      return findLeaf(activeTab.root, activeTab.zoomedPaneId) ?? activeTab.root;
+    }
+    return activeTab.root;
+  });
+
+  function makeId(prefix: string): string {
+    nextIdCounter += 1;
+    return `${prefix}-${nextIdCounter}`;
+  }
+
+  function getDefaultProfile(): string {
+    return profiles.find((p) => p.name === 'cmd')?.name ?? profiles[0]?.name ?? 'cmd';
+  }
+
+  function cwdBasename(cwd: string): string {
+    const trimmed = cwd.trim().replace(/[\\/]+$/, '');
+    if (!trimmed) return cwd.trim();
+    if (/^[a-zA-Z]:$/.test(trimmed)) return `${trimmed}\\`;
+    const parts = trimmed.split(/[\\/]/);
+    return parts[parts.length - 1] || trimmed;
+  }
+
+  function updateLeafCwd(node: PaneNode, leafId: string, cwd: string): PaneNode {
+    if (node.kind === 'leaf') {
+      if (node.id !== leafId || node.cwd === cwd) return node;
+      return { ...node, cwd };
+    }
+    const nextA = updateLeafCwd(node.a, leafId, cwd);
+    if (nextA !== node.a) return { ...node, a: nextA };
+    const nextB = updateLeafCwd(node.b, leafId, cwd);
+    if (nextB !== node.b) return { ...node, b: nextB };
+    return node;
+  }
+
+  function handleLeafCwd(leafId: string, cwd: string) {
+    for (let i = 0; i < tabs.length; i += 1) {
+      const tab = tabs[i];
+      const leaf = findLeaf(tab.root, leafId);
+      if (!leaf) continue;
+
+      const nextRoot = updateLeafCwd(tab.root, leafId, cwd);
+      const shouldUpdateTitle =
+        tab.activePaneId === leafId && !customTitles.has(tab.id);
+      const nextTitle = shouldUpdateTitle
+        ? cwdBasename(cwd) || leaf.profile
+        : tab.title;
+
+      if (nextRoot !== tab.root || nextTitle !== tab.title) {
+        tabs[i] = { ...tab, root: nextRoot, title: nextTitle };
+      }
+      break;
+    }
+  }
+
+  function createLeaf(profile: string, cwd = ''): LeafNode {
+    const leafId = makeId('leaf');
+    const pane = new TerminalPane({
+      profile,
+      cwd: cwd || null,
+      autoFocus: false,
+      onWarning: (msg) => {
+        warning = msg;
+      },
+      onCwd: (nextCwd) => {
+        handleLeafCwd(leafId, nextCwd);
+      },
+      onExit: () => {
+        if (activeTab?.activePaneId === leafId) {
+          pane.focus();
+        }
+      },
+      shouldClaimKey: (e) => {
+        const action = resolveAction(e, {}, true);
+        return action !== null && HANDLED_ACTIONS.has(action);
+      },
+    });
+    paneMap.set(leafId, pane);
+    return {
+      kind: 'leaf',
+      id: leafId,
+      paneId: '',
+      profile,
+      cwd,
+      title: profile,
+    };
+  }
+
+  function setTabPanesActive(tab: TabState | null | undefined, active: boolean) {
+    if (!tab) return;
+    for (const leaf of listLeaves(tab.root)) {
+      paneMap.get(leaf.id)?.setActive(active);
+    }
+  }
+
+  function focusLeaf(leafId: string) {
+    const pane = paneMap.get(leafId);
+    if (!pane) return;
+    requestAnimationFrame(() => {
+      if (activeTab?.activePaneId === leafId) {
+        pane.focus();
+      }
+    });
+  }
+
+  function getActivePane(): TerminalPane | null {
+    return activeTab ? (paneMap.get(activeTab.activePaneId) ?? null) : null;
+  }
+
+  function disposePane(leafId: string) {
+    const pane = paneMap.get(leafId);
+    if (pane) {
+      paneMap.delete(leafId);
+      pane.dispose();
+    }
+  }
+
+  function attachPane(leafId: string): (slot: HTMLElement) => void | (() => void) {
+    return (slot) => {
+      return untrack(() => {
+        const pane = paneMap.get(leafId) ?? null;
+        if (!pane) return;
+
+        if (pane.hostEl.parentElement !== slot) {
+          slot.appendChild(pane.hostEl);
+        }
+
+        const isInActiveTab =
+          activeTab !== null && findLeaf(activeTab.root, leafId) !== null;
+        pane.setActive(isInActiveTab);
+
+        if (!pane.isMounted()) {
+          void pane.mount().catch((err) => {
+            errorMessage = err instanceof Error ? err.message : String(err);
+          });
+        } else {
+          pane.notifyAttached();
+        }
+
+        if (activeTab && activeTab.activePaneId === leafId && !searchOpen && !pendingClose) {
+          focusLeaf(leafId);
+        }
+
+        return () => {
+          if (pane.hostEl.parentElement === slot) {
+            slot.removeChild(pane.hostEl);
+          }
+        };
+      });
+    };
+  }
+
+  function closeSearch(refocus = true) {
+    if (searchOpen) {
+      getActivePane()?.clearSearch();
+      searchOpen = false;
+      searchMatchFound = null;
+    }
+    if (refocus && activeTab) {
+      focusLeaf(activeTab.activePaneId);
+    }
+  }
+
+  async function openSearch() {
+    searchOpen = true;
+    await tick();
+    searchInputEl?.focus();
+    searchInputEl?.select();
+  }
+
+  function runSearch(direction: 'next' | 'prev', incremental = false) {
+    const pane = getActivePane();
+    if (!pane || !searchQuery) {
+      pane?.clearSearch();
+      searchMatchFound = null;
+      return;
+    }
+    searchMatchFound =
+      direction === 'next'
+        ? pane.findNext(searchQuery, incremental ? { incremental: true } : undefined)
+        : pane.findPrevious(searchQuery);
+  }
+
+  function selectTab(tabId: string) {
+    if (tabId === activeTabId) {
+      if (activeTab) {
+        if (activeTab.badge) {
+          const idx = tabs.findIndex((t) => t.id === tabId);
+          if (idx >= 0) tabs[idx] = { ...tabs[idx], badge: false };
+        }
+        focusLeaf(activeTab.activePaneId);
+      }
+      return;
+    }
+
+    const nextIdx = tabs.findIndex((t) => t.id === tabId);
+    if (nextIdx < 0) return;
+
+    closeSearch(false);
+    setTabPanesActive(activeTab, false);
+
+    const nextTab = tabs[nextIdx];
+    if (nextTab.badge) {
+      tabs[nextIdx] = { ...nextTab, badge: false };
+    }
+    activeTabId = tabId;
+    setTabPanesActive(tabs[nextIdx], true);
+    focusLeaf(tabs[nextIdx].activePaneId);
+  }
+
+  function createTab(profileName?: string) {
+    const profile = profileName ?? getDefaultProfile();
+    const leaf = createLeaf(profile);
+    const tab: TabState = {
+      id: makeId('tab'),
+      title: profile,
+      root: leaf,
+      activePaneId: leaf.id,
+      zoomedPaneId: null,
+      badge: false,
+    };
+
+    closeSearch(false);
+    setTabPanesActive(activeTab, false);
+    tabs.push(tab);
+    activeTabId = tab.id;
+    focusLeaf(leaf.id);
+  }
+
+  function renameTab(tabId: string, title: string) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    customTitles.add(tabId);
+    tabs[idx] = { ...tabs[idx], title };
+  }
+
+  function splitActive(dir: SplitDir) {
+    if (!activeTab) return;
+    const currentLeaf = findLeaf(activeTab.root, activeTab.activePaneId);
+    if (!currentLeaf) return;
+
+    const newLeaf = createLeaf(currentLeaf.profile, currentLeaf.cwd);
+    const nextRoot = splitLeaf(activeTab.root, currentLeaf.id, dir, newLeaf, () =>
+      makeId('split'),
+    );
+    const idx = tabs.findIndex((t) => t.id === activeTab.id);
+    if (idx < 0) {
+      disposePane(newLeaf.id);
+      return;
+    }
+
+    tabs[idx] = {
+      ...activeTab,
+      root: nextRoot,
+      activePaneId: newLeaf.id,
+      zoomedPaneId: null,
+    };
+    focusLeaf(newLeaf.id);
+  }
+
+  function handleFocusPane(leafId: string) {
+    if (!activeTab || activeTab.activePaneId === leafId) return;
+    const idx = tabs.findIndex((t) => t.id === activeTab.id);
+    if (idx < 0) return;
+    tabs[idx] = { ...activeTab, activePaneId: leafId };
+    focusLeaf(leafId);
+  }
+
+  function handleResizeRatio(splitId: string, ratio: number) {
+    if (!activeTab) return;
+    const nextRoot = setSplitRatio(activeTab.root, splitId, ratio);
+    if (nextRoot === activeTab.root) return;
+    const idx = tabs.findIndex((t) => t.id === activeTab.id);
+    if (idx >= 0) {
+      tabs[idx] = { ...activeTab, root: nextRoot };
+    }
+  }
+
+  function focusDirection(dir: FocusDir) {
+    if (!activeTab) return;
+    const nextId = moveFocus(activeTab.root, activeTab.activePaneId, dir);
+    if (nextId === activeTab.activePaneId) return;
+    const idx = tabs.findIndex((t) => t.id === activeTab.id);
+    if (idx < 0) return;
+    tabs[idx] = { ...activeTab, activePaneId: nextId, zoomedPaneId: null };
+    focusLeaf(nextId);
+  }
+
+  function resizeDirection(dir: FocusDir) {
+    if (!activeTab || activeTab.zoomedPaneId) return;
+    const nextRoot = adjustActiveSplit(activeTab.root, activeTab.activePaneId, dir, 0.05);
+    if (nextRoot === activeTab.root) return;
+    const idx = tabs.findIndex((t) => t.id === activeTab.id);
+    if (idx >= 0) {
+      tabs[idx] = { ...activeTab, root: nextRoot };
+    }
+  }
+
+  function toggleZoom() {
+    if (!activeTab || activeTab.root.kind !== 'split') return;
+    const idx = tabs.findIndex((t) => t.id === activeTab.id);
+    if (idx < 0) return;
+    const nextZoom =
+      activeTab.zoomedPaneId === activeTab.activePaneId ? null : activeTab.activePaneId;
+    tabs[idx] = { ...activeTab, zoomedPaneId: nextZoom };
+    focusLeaf(activeTab.activePaneId);
+  }
+
+  async function hasRunningProcess(leafId: string): Promise<boolean> {
+    const ptyId = paneMap.get(leafId)?.getPaneId();
+    if (!ptyId) return false;
+    try {
+      return await ptyHasChildProcess(ptyId);
+    } catch {
+      return false;
+    }
+  }
+
+  async function requestClosePane(tabId: string, leafId: string) {
+    if (closingPanes.has(leafId) || closingTabs.has(tabId)) return;
+    closingPanes.add(leafId);
+    try {
+      const running = await hasRunningProcess(leafId);
+      if (running) {
+        pendingClose = { kind: 'pane', tabId, leafId };
+      } else {
+        performClosePane(tabId, leafId);
+      }
+    } finally {
+      closingPanes.delete(leafId);
+    }
+  }
+
+  async function requestCloseTab(tabId: string) {
+    if (closingTabs.has(tabId)) return;
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    closingTabs.add(tabId);
+    try {
+      const checks = await Promise.all(
+        listLeaves(tab.root).map((leaf) => hasRunningProcess(leaf.id)),
+      );
+      if (checks.some(Boolean)) {
+        pendingClose = { kind: 'tab', tabId };
+      } else {
+        performCloseTab(tabId);
+      }
+    } finally {
+      closingTabs.delete(tabId);
+    }
+  }
+
+  function performClosePane(tabId: string, leafId: string) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const tab = tabs[idx];
+    const nextRoot = closeLeaf(tab.root, leafId);
+    if (nextRoot === null) {
+      performCloseTab(tabId);
+      return;
+    }
+
+    disposePane(leafId);
+    const nextActivePaneId =
+      tab.activePaneId === leafId ? listLeaves(nextRoot)[0].id : tab.activePaneId;
+    const nextZoomedPaneId = tab.zoomedPaneId === leafId ? null : tab.zoomedPaneId;
+
+    tabs[idx] = {
+      ...tab,
+      root: nextRoot,
+      activePaneId: nextActivePaneId,
+      zoomedPaneId: nextZoomedPaneId,
+    };
+
+    if (activeTabId === tabId) {
+      focusLeaf(nextActivePaneId);
+    }
+  }
+
+  function performCloseTab(tabId: string) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const tab = tabs[idx];
+
+    if (activeTabId === tabId) {
+      closeSearch(false);
+    }
+
+    for (const leaf of listLeaves(tab.root)) {
+      disposePane(leaf.id);
+    }
+    customTitles.delete(tabId);
+    tabs.splice(idx, 1);
+
+    if (tabs.length === 0) {
+      activeTabId = '';
+      void getCurrentWindow()
+        .close()
+        .catch((err) => {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        });
+      return;
+    }
+
+    if (activeTabId === tabId) {
+      const nextTab = tabs[Math.min(idx, tabs.length - 1)];
+      activeTabId = nextTab.id;
+      setTabPanesActive(nextTab, true);
+      focusLeaf(nextTab.activePaneId);
+    }
+  }
+
+  function confirmPendingClose() {
+    const pending = pendingClose;
+    pendingClose = null;
+    if (!pending) return;
+    if (pending.kind === 'pane') {
+      performClosePane(pending.tabId, pending.leafId);
+    } else {
+      performCloseTab(pending.tabId);
+    }
+  }
+
+  function cancelPendingClose() {
+    pendingClose = null;
+    if (activeTab) {
+      focusLeaf(activeTab.activePaneId);
+    }
+  }
+
+  function focusModalCancel(node: HTMLButtonElement) {
+    node.focus();
+  }
+
+  function isUiEditable(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.classList.contains('xterm-helper-textarea')) return false;
+    return (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target.isContentEditable
+    );
+  }
+
+  function dispatchAction(action: string): boolean {
+    if (action === 'new_tab') {
+      createTab();
+      return true;
+    }
+    if (action === 'new_window') {
+      void windowNew().catch((err) => {
+        errorMessage = err instanceof Error ? err.message : String(err);
+      });
+      return true;
+    }
+    if (action === 'close_pane') {
+      if (activeTab) void requestClosePane(activeTab.id, activeTab.activePaneId);
+      return true;
+    }
+    if (action === 'split_right') {
+      splitActive('h');
+      return true;
+    }
+    if (action === 'split_down') {
+      splitActive('v');
+      return true;
+    }
+    if (action === 'focus_left') {
+      focusDirection('left');
+      return true;
+    }
+    if (action === 'focus_right') {
+      focusDirection('right');
+      return true;
+    }
+    if (action === 'focus_up') {
+      focusDirection('up');
+      return true;
+    }
+    if (action === 'focus_down') {
+      focusDirection('down');
+      return true;
+    }
+    if (action === 'resize_left') {
+      resizeDirection('left');
+      return true;
+    }
+    if (action === 'resize_right') {
+      resizeDirection('right');
+      return true;
+    }
+    if (action === 'resize_up') {
+      resizeDirection('up');
+      return true;
+    }
+    if (action === 'resize_down') {
+      resizeDirection('down');
+      return true;
+    }
+    if (action === 'toggle_zoom') {
+      toggleZoom();
+      return true;
+    }
+    if (action === 'next_tab') {
+      if (tabs.length > 1) {
+        const idx = tabs.findIndex((t) => t.id === activeTabId);
+        selectTab(tabs[(idx + 1) % tabs.length].id);
+      }
+      return true;
+    }
+    if (action === 'prev_tab') {
+      if (tabs.length > 1) {
+        const idx = tabs.findIndex((t) => t.id === activeTabId);
+        selectTab(tabs[(idx - 1 + tabs.length) % tabs.length].id);
+      }
+      return true;
+    }
+    if (action.startsWith('tab_')) {
+      const index = Number(action.slice(4)) - 1;
+      if (index >= 0 && index < tabs.length) {
+        selectTab(tabs[index].id);
+      }
+      return true;
+    }
+    if (action === 'copy_or_copy_block') {
+      const pane = getActivePane();
+      if (pane?.hasSelection()) {
+        void navigator.clipboard.writeText(pane.getSelection()).catch(() => {});
+      }
+      return true;
+    }
+    if (action === 'paste') {
+      const pane = getActivePane();
+      if (pane) {
+        void navigator.clipboard
+          .readText()
+          .then((text) => {
+            if (text) pane.paste(text);
+          })
+          .catch(() => {});
+      }
+      return true;
+    }
+    if (action === 'find') {
+      void openSearch();
+      return true;
+    }
+    return false;
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (pendingClose !== null) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelPendingClose();
+      }
+      return;
+    }
+
+    const action = resolveAction(e, {}, true);
+    if (!action || !HANDLED_ACTIONS.has(action)) return;
+
+    if (isUiEditable(e.target)) {
+      if (action === 'find' && searchOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInputEl?.focus();
+        searchInputEl?.select();
+      }
+      return;
+    }
+
+    if (dispatchAction(action)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
   onMount(() => {
-    let pane: TerminalPane | null = null;
+    window.addEventListener('keydown', onKeyDown, true);
     let cancelled = false;
 
     void (async () => {
       try {
-        const profiles = await profilesList();
-        if (cancelled || !hostEl) return;
-
-        const defaultProfile =
-          profiles.find((profile) => profile.name === 'cmd') ?? profiles[0];
-        if (!defaultProfile) {
-          errorMessage = 'No shell profiles available.';
+        const detected = await profilesList();
+        if (cancelled) return;
+        if (detected.length === 0) {
+          errorMessage = '未检测到可用的 Shell 配置。';
           return;
         }
-
-        pane = new TerminalPane({
-          profile: defaultProfile.name,
-          onWarning: (msg) => {
-            warning = msg;
-          },
-          onExit: () => {
-            pane?.focus();
-          },
-        });
-
-        await pane.mount(hostEl);
-        if (cancelled) {
-          pane.dispose();
-          pane = null;
-        }
+        profiles = detected;
+        createTab(getDefaultProfile());
       } catch (err) {
-        pane?.dispose();
-        pane = null;
         if (!cancelled) {
           errorMessage = err instanceof Error ? err.message : String(err);
         }
@@ -49,20 +686,43 @@
 
     return () => {
       cancelled = true;
-      pane?.dispose();
-      pane = null;
+      window.removeEventListener('keydown', onKeyDown, true);
     };
+  });
+
+  onDestroy(() => {
+    for (const pane of paneMap.values()) {
+      pane.dispose();
+    }
+    paneMap.clear();
   });
 </script>
 
-<main class="terminal-shell">
+<main class="app-shell">
+  {#if tabs.length > 0}
+    <TabBar
+      {tabs}
+      {activeTabId}
+      {profiles}
+      onSelectTab={selectTab}
+      onCloseTab={(tabId) => void requestCloseTab(tabId)}
+      onRenameTab={renameTab}
+      onNewTab={createTab}
+      onNewWindow={() => {
+        void windowNew().catch((err) => {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        });
+      }}
+    />
+  {/if}
+
   {#if warning}
     <div class="notice-bar" role="status">
       <span class="notice-text">{warning}</span>
       <button
         type="button"
         class="notice-dismiss"
-        aria-label="Dismiss warning"
+        aria-label="关闭提示"
         onclick={() => {
           warning = null;
         }}
@@ -72,19 +732,110 @@
     </div>
   {/if}
 
-  {#if errorMessage}
-    <div class="error-state" role="alert">
-      <p>{errorMessage}</p>
-    </div>
-  {:else}
-    <div class="terminal-frame">
-      <div class="terminal-host" bind:this={hostEl}></div>
+  <section class="workspace-area">
+    {#if errorMessage}
+      <div class="error-state" role="alert">
+        <p>{errorMessage}</p>
+      </div>
+    {:else if activeTab && displayNode}
+      <PaneView
+        node={displayNode}
+        activePaneId={activeTab.activePaneId}
+        {attachPane}
+        onFocusPane={handleFocusPane}
+        onResizeRatio={handleResizeRatio}
+      />
+    {/if}
+
+    {#if searchOpen}
+      <div class="search-bar" role="search" aria-label="终端输出搜索">
+        <input
+          type="text"
+          class={['search-input', searchMatchFound === false && searchQuery.length > 0 && 'no-match']}
+          placeholder="搜索输出..."
+          bind:this={searchInputEl}
+          bind:value={searchQuery}
+          oninput={() => runSearch('next', true)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              runSearch(e.shiftKey ? 'prev' : 'next');
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              closeSearch(true);
+            }
+          }}
+        />
+        <button
+          type="button"
+          class="search-btn"
+          title="上一个匹配 (Shift+Enter)"
+          aria-label="上一个匹配"
+          onclick={() => runSearch('prev')}
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          class="search-btn"
+          title="下一个匹配 (Enter)"
+          aria-label="下一个匹配"
+          onclick={() => runSearch('next')}
+        >
+          ↓
+        </button>
+        <button
+          type="button"
+          class="search-btn"
+          title="关闭搜索 (Esc)"
+          aria-label="关闭搜索"
+          onclick={() => closeSearch(true)}
+        >
+          ×
+        </button>
+      </div>
+    {/if}
+  </section>
+
+  {#if activeLeaf}
+    <StatusBar
+      cwd={activeLeaf.cwd}
+      profile={activeLeaf.profile}
+      visible={showStatusBar}
+      zoomed={activeTab?.zoomedPaneId !== null && activeTab?.zoomedPaneId !== undefined}
+    />
+  {/if}
+
+  {#if pendingClose}
+    <div class="modal-backdrop" role="presentation">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="close-modal-title">
+        <h2 id="close-modal-title" class="modal-title">确认关闭</h2>
+        <p class="modal-message">
+          {pendingClose.kind === 'pane'
+            ? '该窗格仍有命令正在运行，确认关闭？'
+            : '该标签页仍有命令正在运行，确认关闭？'}
+        </p>
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            {@attach focusModalCancel}
+            onclick={cancelPendingClose}
+          >
+            取消
+          </button>
+          <button type="button" class="btn btn-danger" onclick={confirmPendingClose}>
+            关闭
+          </button>
+        </div>
+      </div>
     </div>
   {/if}
 </main>
 
 <style>
-  .terminal-shell {
+  .app-shell {
     position: relative;
     width: 100%;
     height: 100%;
@@ -129,21 +880,13 @@
     background-color: rgba(148, 163, 184, 0.15);
   }
 
-  .terminal-frame {
+  .workspace-area {
+    position: relative;
     flex: 1 1 auto;
     min-width: 0;
     min-height: 0;
     display: flex;
-    padding: 4px 6px;
-  }
-
-  .terminal-host {
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 0;
-    width: 100%;
-    height: 100%;
-    padding: 0;
+    overflow: hidden;
   }
 
   .error-state {
@@ -155,5 +898,131 @@
     color: #fca5a5;
     font-family: var(--font-mono);
     font-size: 0.9rem;
+  }
+
+  .search-bar {
+    position: absolute;
+    top: 8px;
+    right: 12px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.55);
+  }
+
+  .search-input {
+    width: 190px;
+    padding: 3px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+    transition: border-color 120ms ease;
+  }
+
+  .search-input:focus {
+    border-color: var(--accent);
+  }
+
+  .search-input.no-match {
+    border-color: rgba(239, 68, 68, 0.8);
+  }
+
+  .search-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: 13px;
+    cursor: pointer;
+    transition: background-color 100ms ease, color 100ms ease;
+  }
+
+  .search-btn:hover {
+    background-color: rgba(148, 163, 184, 0.16);
+    color: var(--fg);
+  }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(2, 6, 23, 0.65);
+    backdrop-filter: blur(2px);
+  }
+
+  .modal-card {
+    width: min(380px, calc(100vw - 32px));
+    padding: 18px 20px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 20px 44px rgba(2, 6, 23, 0.65);
+  }
+
+  .modal-title {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .modal-message {
+    margin: 0 0 18px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--fg-muted);
+  }
+
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .btn {
+    padding: 6px 14px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .btn-secondary {
+    background-color: transparent;
+    border-color: var(--border);
+    color: var(--fg);
+  }
+
+  .btn-secondary:hover {
+    background-color: rgba(148, 163, 184, 0.14);
+  }
+
+  .btn-danger {
+    background-color: var(--danger);
+    color: #fff;
+  }
+
+  .btn-danger:hover {
+    background-color: #dc2626;
   }
 </style>

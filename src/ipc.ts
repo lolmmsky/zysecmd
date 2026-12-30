@@ -91,6 +91,16 @@ export async function profilesList(): Promise<ShellProfile[]> {
   return invoke<ShellProfile[]>('profiles_list');
 }
 
+export async function windowNew(opts?: {
+  layoutName?: string;
+  initialState?: string;
+}): Promise<void> {
+  return invoke<void>('window_new', {
+    layoutName: opts?.layoutName ?? null,
+    initialState: opts?.initialState ?? null,
+  });
+}
+
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {
   return listen<PromptReadyEvent>('shell://prompt-ready', (e) => handler(e.payload));
 }

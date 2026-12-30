@@ -3,10 +3,11 @@ pub mod ipc;
 pub mod pty;
 pub mod shell;
 
-use crate::ipc::AppState;
+use crate::ipc::{AppState, WindowBootstrap};
 use crate::pty::manager::PtyManager;
 use crate::shell::{detect_profiles, materialize_scripts};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent};
@@ -28,9 +29,24 @@ pub fn run() {
         pty_manager: Arc::new(PtyManager::new(scripts)),
         profiles: RwLock::new(profiles),
         data_dir,
+        window_bootstrap: Mutex::new(HashMap::<String, WindowBootstrap>::new()),
     };
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = ipc::create_app_window(&handle, None, None) {
+                    tracing::error!("failed to open window on secondary launch: {err}");
+                }
+            });
+        }))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_filter(|label| label == "main")
+                .build(),
+        )
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             ipc::pty_spawn,
@@ -39,6 +55,7 @@ pub fn run() {
             ipc::pty_kill,
             ipc::pty_has_child_process,
             ipc::profiles_list,
+            ipc::window_new,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");
