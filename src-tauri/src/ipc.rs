@@ -42,6 +42,12 @@ pub struct OpenCwdPayload {
     pub cwd: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowShownPayload {
+    pub suppress_default_tab: bool,
+}
+
 pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub profiles: Arc<RwLock<Vec<ShellProfile>>>,
@@ -357,7 +363,7 @@ pub fn app_bootstrap(
     })
 }
 
-pub fn show_and_focus_main(app: &AppHandle) -> AppResult<bool> {
+pub fn show_and_focus_main(app: &AppHandle, suppress_default_tab: bool) -> AppResult<bool> {
     let Some(main_win) = app.get_webview_window("main") else {
         return Ok(false);
     };
@@ -366,7 +372,13 @@ pub fn show_and_focus_main(app: &AppHandle) -> AppResult<bool> {
         .map_err(|e| AppError::Tauri(e.to_string()))?;
     let _ = main_win.unminimize();
     let _ = main_win.set_focus();
-    if let Err(err) = app.emit_to("main", "app://window-shown", ()) {
+    if let Err(err) = app.emit_to(
+        "main",
+        "app://window-shown",
+        WindowShownPayload {
+            suppress_default_tab,
+        },
+    ) {
         tracing::debug!("failed to emit app://window-shown to main: {err}");
     }
     Ok(true)

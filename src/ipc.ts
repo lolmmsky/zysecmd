@@ -150,6 +150,10 @@ export interface OpenCwdEvent {
   cwd: string;
 }
 
+export interface WindowShownEvent {
+  suppressDefaultTab: boolean;
+}
+
 export interface ContextMenuStatus {
   supported: boolean;
   registered: boolean;
@@ -357,8 +361,10 @@ export function onWindowHidden(handler: () => void): Promise<UnlistenFn> {
   return listen<void>('app://window-hidden', () => handler());
 }
 
-export function onWindowShown(handler: () => void): Promise<UnlistenFn> {
-  return listen<void>('app://window-shown', () => handler());
+export function onWindowShown(
+  handler: (event: WindowShownEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<WindowShownEvent>('app://window-shown', (e) => handler(e.payload));
 }
 
 export function onOpenCwd(handler: (event: OpenCwdEvent) => void): Promise<UnlistenFn> {

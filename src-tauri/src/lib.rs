@@ -185,15 +185,21 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if app.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                return;
+            }
             let initial_cwd = context_menu::parse_cwd_from_args(&argv);
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
+                if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                    return;
+                }
                 let main_hidden = handle
                     .get_webview_window("main")
                     .map(|w| !w.is_visible().unwrap_or(false))
                     .unwrap_or(false);
                 if main_hidden {
-                    match ipc::show_and_focus_main(&handle) {
+                    match ipc::show_and_focus_main(&handle, initial_cwd.is_some()) {
                         Ok(true) => {
                             if let Some(cwd) = initial_cwd {
                                 if let Err(err) = handle.emit_to(
@@ -245,9 +251,15 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
+                        if app.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                            return;
+                        }
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            match ipc::show_and_focus_main(&handle) {
+                            if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                                return;
+                            }
+                            match ipc::show_and_focus_main(&handle, false) {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     if let Err(err) =
@@ -265,8 +277,14 @@ pub fn run() {
                         });
                     }
                     "new_window" => {
+                        if app.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                            return;
+                        }
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                                return;
+                            }
                             if let Err(err) = ipc::create_app_window(&handle, None, None, None) {
                                 tracing::error!("failed to create new window from tray: {err}");
                             }
@@ -304,9 +322,16 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let handle = tray.app_handle().clone();
+                        let app = tray.app_handle();
+                        if app.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                            return;
+                        }
+                        let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            match ipc::show_and_focus_main(&handle) {
+                            if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                                return;
+                            }
+                            match ipc::show_and_focus_main(&handle, false) {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     if let Err(err) =

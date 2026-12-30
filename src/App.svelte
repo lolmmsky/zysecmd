@@ -173,6 +173,7 @@
   let settingsOpen = $state(false);
   let settingsInitialTab = $state<'general' | 'appearance'>('general');
   let settingsRef = $state<ReturnType<typeof SettingsType> | undefined>();
+  let loadingOverlay = $state<OverlayKind | null>(null);
 
   let pendingClose = $state<PendingClose | null>(null);
 
@@ -667,6 +668,7 @@
 
   function closeOverlays(refocus = true) {
     overlayLoadToken += 1;
+    loadingOverlay = null;
     commandPaletteOpen = false;
     launchConfigsOpen = false;
     historyOpen = false;
@@ -680,6 +682,7 @@
 
   async function openOverlayLazy(kind: OverlayKind, settingsTab?: 'general' | 'appearance') {
     const token = ++overlayLoadToken;
+    loadingOverlay = kind;
     try {
       switch (kind) {
         case 'commandPalette':
@@ -718,6 +721,10 @@
         errorMessage = err instanceof Error ? err.message : String(err);
       }
       return;
+    } finally {
+      if (token === overlayLoadToken) {
+        loadingOverlay = null;
+      }
     }
 
     if (token !== overlayLoadToken) return;
@@ -735,7 +742,7 @@
   }
 
   function toggleCommandPalette() {
-    if (commandPaletteOpen) {
+    if (commandPaletteOpen || loadingOverlay === 'commandPalette') {
       closeOverlays(true);
       return;
     }
@@ -747,7 +754,7 @@
   }
 
   function toggleHistorySearch() {
-    if (historyOpen) {
+    if (historyOpen || loadingOverlay === 'history') {
       closeOverlays(true);
       return;
     }
@@ -755,7 +762,7 @@
   }
 
   function toggleDirJump() {
-    if (dirJumpOpen) {
+    if (dirJumpOpen || loadingOverlay === 'dirJump') {
       closeOverlays(true);
       return;
     }
@@ -763,7 +770,7 @@
   }
 
   function toggleFavorites() {
-    if (favoritesOpen) {
+    if (favoritesOpen || loadingOverlay === 'favorites') {
       closeOverlays(true);
       return;
     }
@@ -779,7 +786,7 @@
   }
 
   function toggleSettings() {
-    if (settingsOpen) {
+    if (settingsOpen || loadingOverlay === 'settings') {
       closeOverlays(true);
       return;
     }
@@ -1149,14 +1156,15 @@
       activeTabId = '';
       if (shouldMinimizeToTray()) {
         windowHidden = true;
-        createTab(getDefaultProfile());
-        void flushLastSession()
-          .then(() => windowHideToTray())
-          .catch((err) => {
-            windowHidden = false;
+        void windowHideToTray().catch((err) => {
+          windowHidden = false;
+          if (tabs.length === 0) {
+            createTab(getDefaultProfile());
+          } else {
             setTabPanesActive(activeTab, true);
-            errorMessage = err instanceof Error ? err.message : String(err);
-          });
+          }
+          errorMessage = err instanceof Error ? err.message : String(err);
+        });
         return;
       }
       void getCurrentWindow()
@@ -1404,7 +1412,7 @@
       return;
     }
 
-    if ((commandPaletteOpen || historyOpen || dirJumpOpen) && e.key === 'Escape') {
+    if ((commandPaletteOpen || historyOpen || dirJumpOpen || loadingOverlay !== null) && e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       closeOverlays(true);
@@ -1419,6 +1427,7 @@
     if (!action || !HANDLED_ACTIONS.has(action)) return;
 
     const anyOverlayOpen =
+      loadingOverlay !== null ||
       commandPaletteOpen ||
       launchConfigsOpen ||
       historyOpen ||
@@ -1580,6 +1589,7 @@
     void onWindowHidden(() => {
       if (cancelled) return;
       windowHidden = true;
+      windowFocused = false;
       for (const pane of paneMap.values()) {
         pane.setActive(false);
       }
@@ -1595,11 +1605,13 @@
         console.error('failed to register app://window-hidden listener:', err);
       });
 
-    void onWindowShown(() => {
+    void onWindowShown((event) => {
       if (cancelled) return;
       windowHidden = false;
       if (tabs.length === 0) {
-        createTab(getDefaultProfile());
+        if (!event.suppressDefaultTab) {
+          createTab(getDefaultProfile());
+        }
       } else if (activeTab) {
         setTabPanesActive(activeTab, true);
         focusLeaf(activeTab.activePaneId);
@@ -1619,7 +1631,9 @@
     void onOpenCwd(({ cwd }) => {
       if (cancelled) return;
       windowHidden = false;
+      closeOverlays(false);
       createTab(getDefaultProfile(), cwd);
+      setTabPanesActive(activeTab, true);
     })
       .then((unlisten) => {
         if (cancelled) {
