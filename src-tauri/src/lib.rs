@@ -16,10 +16,12 @@ use crate::store::{
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
-use tauri::{Manager, RunEvent};
+use std::time::{Duration, SystemTime};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, RunEvent};
 
 const LOG_RETENTION_FILES: usize = 7;
 
@@ -131,9 +133,8 @@ pub fn run() {
     let dir_store = DirStore::new(db.clone());
     let favorites_store = FavoritesStore::new(db.clone());
     let layouts_store = LayoutsStore::new(db);
-    let detected_profiles = detect_profiles();
     let config_manager = Arc::new(
-        ConfigManager::load_or_create(&data_dir, detected_profiles)
+        ConfigManager::load_or_create_with(&data_dir, detect_profiles)
             .expect("failed to load or create config.toml"),
     );
     let initial_cfg = config_manager.get();
@@ -141,8 +142,16 @@ pub fn run() {
         tracing::error!("invalid initial config filter: {err}; falling back to default filter");
         PrivacyFilter::default_filter()
     });
-    if let Err(err) = history_store.prune(initial_cfg.history.retention_days, now_unix_ms()) {
-        tracing::warn!("failed to prune command_runs: {err}");
+    {
+        let prune_store = history_store.clone();
+        let retention_days = initial_cfg.history.retention_days;
+        let _ = std::thread::Builder::new()
+            .name("zysecmd-history-prune".to_string())
+            .spawn(move || {
+                if let Err(err) = prune_store.prune(retention_days, now_unix_ms()) {
+                    tracing::warn!("failed to prune command_runs: {err}");
+                }
+            });
     }
     let initial_args: Vec<String> = std::env::args().collect();
     let mut initial_bootstrap = HashMap::<String, WindowBootstrap>::new();
@@ -169,6 +178,7 @@ pub fn run() {
         privacy_filter: Arc::new(RwLock::new(privacy_filter)),
         capture_from_shell: Arc::new(AtomicBool::new(initial_cfg.history.capture_from_shell)),
         config_manager,
+        app_exiting: Arc::new(AtomicBool::new(false)),
     };
     let watcher_manager = Arc::clone(&app_state.config_manager);
     let watcher_handles = app_state.handles();
@@ -178,6 +188,32 @@ pub fn run() {
             let initial_cwd = context_menu::parse_cwd_from_args(&argv);
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
+                let main_hidden = handle
+                    .get_webview_window("main")
+                    .map(|w| !w.is_visible().unwrap_or(false))
+                    .unwrap_or(false);
+                if main_hidden {
+                    match ipc::show_and_focus_main(&handle) {
+                        Ok(true) => {
+                            if let Some(cwd) = initial_cwd {
+                                if let Err(err) = handle.emit_to(
+                                    "main",
+                                    "app://open-cwd",
+                                    ipc::OpenCwdPayload { cwd },
+                                ) {
+                                    tracing::warn!(
+                                        "failed to emit app://open-cwd to main: {err}"
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!("failed to show hidden main window: {err}");
+                        }
+                    }
+                }
                 if let Err(err) = ipc::create_app_window(&handle, None, None, initial_cwd) {
                     tracing::error!("failed to open window on secondary launch: {err}");
                 }
@@ -192,6 +228,110 @@ pub fn run() {
         .manage(app_state)
         .setup(move |app| {
             watcher_manager.start_watcher(app.handle().clone(), watcher_handles);
+
+            let show_item = MenuItemBuilder::with_id("show", "显示 zysecmd").build(app)?;
+            let new_window_item = MenuItemBuilder::with_id("new_window", "新建窗口").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "退出 zysecmd").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .item(&show_item)
+                .item(&new_window_item)
+                .separator()
+                .item(&quit_item)
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("zysecmd")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match ipc::show_and_focus_main(&handle) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if let Err(err) =
+                                        ipc::create_app_window(&handle, None, None, None)
+                                    {
+                                        tracing::error!(
+                                            "failed to create window from tray show: {err}"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::error!("failed to show main window from tray: {err}");
+                                }
+                            }
+                        });
+                    }
+                    "new_window" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ipc::create_app_window(&handle, None, None, None) {
+                                tracing::error!("failed to create new window from tray: {err}");
+                            }
+                        });
+                    }
+                    "quit" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.app_exiting.store(true, Ordering::SeqCst);
+                        }
+                        if app.get_webview_window("main").is_some() {
+                            let _ = app.emit_to("main", "app://quit-requested", ());
+                            let handle = app.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("zysecmd-quit-fallback".to_string())
+                                .spawn(move || {
+                                    std::thread::sleep(Duration::from_millis(1500));
+                                    if let Some(state) = handle.try_state::<AppState>() {
+                                        state.pty_manager.kill_all();
+                                    }
+                                    handle.exit(0);
+                                });
+                        } else {
+                            if let Some(state) = app.try_state::<AppState>() {
+                                state.pty_manager.kill_all();
+                            }
+                            app.exit(0);
+                        }
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let handle = tray.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            match ipc::show_and_focus_main(&handle) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if let Err(err) =
+                                        ipc::create_app_window(&handle, None, None, None)
+                                    {
+                                        tracing::error!(
+                                            "failed to create window on tray click: {err}"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        "failed to show main window on tray click: {err}"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -219,6 +359,9 @@ pub fn run() {
             ipc::config_open_file,
             ipc::open_external,
             ipc::window_take_bootstrap,
+            ipc::app_bootstrap,
+            ipc::window_hide_to_tray,
+            ipc::app_quit_now,
             ipc::context_menu_status,
             ipc::context_menu_set,
         ])

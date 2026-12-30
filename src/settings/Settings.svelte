@@ -497,6 +497,11 @@
               <span>显示底部状态栏</span>
             </label>
 
+            <label class="toggle-field">
+              <input type="checkbox" bind:checked={draft.general.minimize_to_tray} />
+              <span>关闭主窗口时常驻系统托盘（秒开）</span>
+            </label>
+
             <label class="field">
               <span class="field-label">后台命令通知阈值（秒，0 表示关闭通知）</span>
               <input

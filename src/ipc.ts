@@ -80,6 +80,7 @@ export interface GeneralConfig {
   confirm_close_running: boolean;
   notify_after_secs: number;
   show_status_bar: boolean;
+  minimize_to_tray: boolean;
 }
 
 export interface AppearanceConfig {
@@ -136,6 +137,17 @@ export interface WindowBootstrap {
   layoutName: string | null;
   initialState: string | null;
   initialCwd: string | null;
+}
+
+export interface AppBootstrapPayload {
+  config: AppConfig;
+  profiles: ShellProfile[];
+  bootstrap: WindowBootstrap | null;
+  layoutJson: string | null;
+}
+
+export interface OpenCwdEvent {
+  cwd: string;
 }
 
 export interface ContextMenuStatus {
@@ -297,6 +309,18 @@ export async function windowTakeBootstrap(): Promise<WindowBootstrap | null> {
   return invoke<WindowBootstrap | null>('window_take_bootstrap');
 }
 
+export async function appBootstrap(): Promise<AppBootstrapPayload> {
+  return invoke<AppBootstrapPayload>('app_bootstrap');
+}
+
+export async function windowHideToTray(): Promise<void> {
+  return invoke<void>('window_hide_to_tray');
+}
+
+export async function appQuitNow(): Promise<void> {
+  return invoke<void>('app_quit_now');
+}
+
 export async function contextMenuStatus(): Promise<ContextMenuStatus> {
   return invoke<ContextMenuStatus>('context_menu_status');
 }
@@ -327,4 +351,20 @@ export function onPtyExit(handler: (event: PtyExitEvent) => void): Promise<Unlis
 
 export function onConfigChanged(handler: (config: AppConfig) => void): Promise<UnlistenFn> {
   return listen<AppConfig>('config://changed', (e) => handler(e.payload));
+}
+
+export function onWindowHidden(handler: () => void): Promise<UnlistenFn> {
+  return listen<void>('app://window-hidden', () => handler());
+}
+
+export function onWindowShown(handler: () => void): Promise<UnlistenFn> {
+  return listen<void>('app://window-shown', () => handler());
+}
+
+export function onOpenCwd(handler: (event: OpenCwdEvent) => void): Promise<UnlistenFn> {
+  return listen<OpenCwdEvent>('app://open-cwd', (e) => handler(e.payload));
+}
+
+export function onQuitRequested(handler: () => void): Promise<UnlistenFn> {
+  return listen<void>('app://quit-requested', () => handler());
 }

@@ -1,5 +1,6 @@
 use crate::config::{
     apply_config_to_handles, emit_config_changed, AppConfig, AppStateHandles, ConfigManager,
+    RestoreSessionMode,
 };
 use crate::error::{AppError, AppResult};
 use crate::pty::manager::{PtyManager, SpawnResult};
@@ -7,7 +8,7 @@ use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEv
 use crate::shell::{ShellKind, ShellProfile};
 use crate::store::{
     now_unix_ms, DirHit, DirStore, Favorite, FavoritesStore, HistoryHit, HistoryStore,
-    LayoutSummary, LayoutsStore, PrivacyFilter,
+    LayoutSummary, LayoutsStore, PrivacyFilter, LAST_SESSION_KEY,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -26,6 +27,21 @@ pub struct WindowBootstrap {
     pub initial_cwd: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppBootstrapPayload {
+    pub config: AppConfig,
+    pub profiles: Vec<ShellProfile>,
+    pub bootstrap: Option<WindowBootstrap>,
+    pub layout_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCwdPayload {
+    pub cwd: String,
+}
+
 pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub profiles: Arc<RwLock<Vec<ShellProfile>>>,
@@ -38,6 +54,7 @@ pub struct AppState {
     pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
     pub capture_from_shell: Arc<AtomicBool>,
     pub config_manager: Arc<ConfigManager>,
+    pub app_exiting: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -47,6 +64,10 @@ impl AppState {
             privacy_filter: Arc::clone(&self.privacy_filter),
             capture_from_shell: Arc::clone(&self.capture_from_shell),
         }
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.app_exiting.load(Ordering::SeqCst)
     }
 }
 
@@ -290,6 +311,84 @@ pub fn window_take_bootstrap(
     state: State<'_, AppState>,
 ) -> Option<WindowBootstrap> {
     state.window_bootstrap.lock().remove(window.label())
+}
+
+#[tauri::command]
+pub fn app_bootstrap(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<AppBootstrapPayload> {
+    let config = state.config_manager.get();
+    let profiles = state.profiles.read().clone();
+    let label = window.label();
+    let bootstrap = state.window_bootstrap.lock().remove(label);
+
+    let layout_json = if let Some(name) = bootstrap.as_ref().and_then(|b| b.layout_name.as_deref()) {
+        match state.layouts_store.load(name) {
+            Ok(json) => json,
+            Err(err) => {
+                tracing::warn!("failed to preload bootstrap layout '{name}': {err}");
+                None
+            }
+        }
+    } else if label == "main"
+        && bootstrap
+            .as_ref()
+            .and_then(|b| b.initial_cwd.as_deref())
+            .is_none()
+        && config.general.restore_session != RestoreSessionMode::Never
+    {
+        match state.layouts_store.load(LAST_SESSION_KEY) {
+            Ok(json) => json,
+            Err(err) => {
+                tracing::warn!("failed to preload last session layout: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(AppBootstrapPayload {
+        config,
+        profiles,
+        bootstrap,
+        layout_json,
+    })
+}
+
+pub fn show_and_focus_main(app: &AppHandle) -> AppResult<bool> {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return Ok(false);
+    };
+    main_win
+        .show()
+        .map_err(|e| AppError::Tauri(e.to_string()))?;
+    let _ = main_win.unminimize();
+    let _ = main_win.set_focus();
+    if let Err(err) = app.emit_to("main", "app://window-shown", ()) {
+        tracing::debug!("failed to emit app://window-shown to main: {err}");
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn window_hide_to_tray(app: AppHandle, window: WebviewWindow) -> AppResult<()> {
+    window.hide().map_err(|e| AppError::Tauri(e.to_string()))?;
+    if let Err(err) = app.emit_to(window.label(), "app://window-hidden", ()) {
+        tracing::debug!(
+            "failed to emit app://window-hidden to {}: {err}",
+            window.label()
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn app_quit_now(app: AppHandle, state: State<'_, AppState>) {
+    state.app_exiting.store(true, Ordering::SeqCst);
+    state.pty_manager.kill_all();
+    app.exit(0);
 }
 
 #[tauri::command]

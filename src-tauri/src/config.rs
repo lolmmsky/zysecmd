@@ -47,6 +47,7 @@ pub struct GeneralConfig {
     pub confirm_close_running: bool,
     pub notify_after_secs: u64,
     pub show_status_bar: bool,
+    pub minimize_to_tray: bool,
 }
 
 impl Default for GeneralConfig {
@@ -57,6 +58,7 @@ impl Default for GeneralConfig {
             confirm_close_running: true,
             notify_after_secs: 10,
             show_status_bar: true,
+            minimize_to_tray: true,
         }
     }
 }
@@ -381,14 +383,17 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
-    pub fn load_or_create(data_dir: &Path, detected_profiles: Vec<ShellProfile>) -> AppResult<Self> {
+    pub fn load_or_create_with<F>(data_dir: &Path, detect_fn: F) -> AppResult<Self>
+    where
+        F: FnOnce() -> Vec<ShellProfile>,
+    {
         let path = data_dir.join(CONFIG_FILE_NAME);
         let initial = if path.exists() {
             match fs::read_to_string(&path) {
                 Ok(text) => match parse_and_validate(&text) {
                     Ok((mut cfg, _)) => {
                         if cfg.profiles.is_empty() {
-                            cfg.profiles = detected_profiles;
+                            cfg.profiles = detect_fn();
                         }
                         cfg
                     }
@@ -397,7 +402,7 @@ impl ConfigManager {
                             "failed to parse/validate existing {}: {err}; falling back to defaults in memory without overwriting file",
                             path.display()
                         );
-                        AppConfig::with_profiles(detected_profiles)
+                        AppConfig::with_profiles(detect_fn())
                     }
                 },
                 Err(err) => {
@@ -405,11 +410,11 @@ impl ConfigManager {
                         "failed to read existing {}: {err}; falling back to defaults in memory without overwriting file",
                         path.display()
                     );
-                    AppConfig::with_profiles(detected_profiles)
+                    AppConfig::with_profiles(detect_fn())
                 }
             }
         } else {
-            let defaults = AppConfig::with_profiles(detected_profiles);
+            let defaults = AppConfig::with_profiles(detect_fn());
             let _ = validate_config(&defaults)?;
             write_config_atomically(&path, &defaults)?;
             defaults
@@ -421,6 +426,10 @@ impl ConfigManager {
             write_lock: Arc::new(Mutex::new(())),
             watcher: Mutex::new(None),
         })
+    }
+
+    pub fn load_or_create(data_dir: &Path, detected_profiles: Vec<ShellProfile>) -> AppResult<Self> {
+        Self::load_or_create_with(data_dir, move || detected_profiles)
     }
 
     pub fn path(&self) -> &Path {
@@ -718,6 +727,7 @@ mod tests {
         assert!(cfg.general.confirm_close_running);
         assert_eq!(cfg.general.notify_after_secs, 10);
         assert!(cfg.general.show_status_bar);
+        assert!(cfg.general.minimize_to_tray);
         assert_eq!(cfg.appearance.theme, "zyse-dark");
         assert_eq!(cfg.appearance.font_size, 14.0);
         assert_eq!(cfg.appearance.line_height, 1.2);
@@ -737,6 +747,63 @@ mod tests {
         assert_eq!(from_int.appearance.font_size, 14.0);
         assert_eq!(from_int.appearance.line_height, 1.0);
         assert_eq!(from_int.appearance.opacity, 1.0);
+        assert!(from_int.general.minimize_to_tray);
+
+        let mut tray_off = cfg;
+        tray_off.general.minimize_to_tray = false;
+        let tray_off_toml = toml::to_string_pretty(&tray_off).expect("serialize tray_off");
+        let parsed_tray_off: AppConfig =
+            toml::from_str(&tray_off_toml).expect("deserialize tray_off");
+        assert!(!parsed_tray_off.general.minimize_to_tray);
+    }
+
+    #[test]
+    fn load_or_create_with_skips_detection_when_valid_profiles_exist() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = make_temp_dir("lazy-detect");
+        let calls = AtomicUsize::new(0);
+
+        // Missing file -> must invoke detect_fn and persist config.toml.
+        let mgr1 = ConfigManager::load_or_create_with(&dir, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            sample_profiles()
+        })
+        .expect("initial create");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr1.get().profiles.len(), 2);
+
+        // Valid existing config with non-empty profiles -> must NOT invoke detect_fn.
+        let mgr2 = ConfigManager::load_or_create_with(&dir, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            panic!("detect_fn should not be called when config.toml has valid profiles");
+        })
+        .expect("load existing");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr2.get().profiles.len(), 2);
+
+        // Valid existing config with empty profiles -> must invoke detect_fn.
+        fs::write(mgr2.path(), "[general]\ndefault_profile = \"cmd\"\n")
+            .expect("write config without profiles");
+        let mgr3 = ConfigManager::load_or_create_with(&dir, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            sample_profiles()
+        })
+        .expect("load empty profiles");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mgr3.get().profiles.len(), 2);
+
+        // Corrupt existing config -> must invoke detect_fn.
+        fs::write(mgr3.path(), "[broken = ").expect("write corrupt config");
+        let mgr4 = ConfigManager::load_or_create_with(&dir, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            sample_profiles()
+        })
+        .expect("load corrupt config");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mgr4.get().profiles.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
