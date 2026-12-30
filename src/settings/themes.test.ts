@@ -180,5 +180,78 @@ ${entries}
         `<plist><dict>${makeItermDict('Background Color', 0, 0, 0)}</dict></plist>`,
       ),
     ).toThrow(/缺少/);
+    expect(() =>
+      importItermColors(
+        `<plist><!-- unclosed comment <dict></dict></plist>`,
+      ),
+    ).toThrow(/注释/);
+    expect(() =>
+      importItermColors(
+        `<plist><dict>
+          <key>Background Color</key>
+          <dict>
+            <key>Red Component</key><real>0.5</integer>
+            <key>Green Component</key><real>0.5</real>
+            <key>Blue Component</key><real>0.5</real>
+          </dict>
+        </dict></plist>`,
+      ),
+    ).toThrow(/缺少|无效/);
+    expect(() =>
+      importItermColors(
+        `<plist><dict>
+          <key>Background Color</key>
+          <dict>
+            <key>Red Component</key><real>0.5abc</real>
+            <key>Green Component</key><real>0.5</real>
+            <key>Blue Component</key><real>0.5</real>
+          </dict>
+        </dict></plist>`,
+      ),
+    ).toThrow(/有效数字/);
+  });
+
+  it('normalizes 3/8-digit WT hex, handles omitted selectionBackground, and sanitizes custom colors', () => {
+    const wt = {
+      ...SAMPLE_WT_THEME,
+      background: '#012',
+      foreground: '#abcdef80',
+    };
+    delete (wt as Partial<typeof SAMPLE_WT_THEME>).selectionBackground;
+    const imported = importWindowsTerminalTheme(JSON.stringify(wt));
+    expect(imported.background).toBe('#001122');
+    expect(imported.foreground).toBe('#ABCDEF80');
+    expect(imported.selectionBackground).toMatch(/^rgba\(/);
+
+    const sanitized = resolveTheme('untrusted', {
+      untrusted: {
+        name: 'Untrusted',
+        background: '#fff; background: url(evil)',
+        foreground: 'javascript:alert(1)',
+        cursor: '#0D9488',
+        selection_background: 'rgba(999, 0, 0, 0.5)',
+        black: '#000',
+        red: '#f00',
+        green: '#0f0',
+        yellow: '#ff0',
+        blue: '#00f',
+        magenta: '#f0f',
+        cyan: '#0ff',
+        white: '#fff',
+        bright_black: 'bad',
+        bright_red: '#f55',
+        bright_green: '#5f5',
+        bright_yellow: '#ff5',
+        bright_blue: '#55f',
+        bright_magenta: '#f5f',
+        bright_cyan: '#5ff',
+        bright_white: '#fff',
+      },
+    });
+    expect(sanitized.background).toBe(BUILTIN_THEMES['zyse-dark'].background);
+    expect(sanitized.foreground).toBe(BUILTIN_THEMES['zyse-dark'].foreground);
+    expect(sanitized.cursor).toBe('#0D9488');
+    expect(sanitized.brightBlack).toBe(BUILTIN_THEMES['zyse-dark'].brightBlack);
+    expect(sanitized.selectionBackground).toMatch(/^rgba\(/);
   });
 });

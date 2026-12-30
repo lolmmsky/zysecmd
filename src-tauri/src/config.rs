@@ -17,8 +17,8 @@ const CONFIG_FILE_NAME: &str = "config.toml";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 const BLOCKED_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "hta", "msi",
-    "scr", "pif", "lnk", "reg",
+    "exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+    "msi", "msp", "msc", "cpl", "scr", "pif", "lnk", "reg", "url", "chm", "jar", "scf",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -164,6 +164,101 @@ pub struct AppStateHandles {
     pub capture_from_shell: Arc<AtomicBool>,
 }
 
+fn is_valid_hex_color(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_rgb_byte(part: &str) -> bool {
+    let trimmed = part.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed.parse::<u8>().is_ok()
+}
+
+fn is_valid_alpha(part: &str) -> bool {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut dot_seen = false;
+    let mut digit_seen = false;
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            digit_seen = true;
+        } else if b == b'.' && !dot_seen {
+            dot_seen = true;
+        } else {
+            return false;
+        }
+    }
+    digit_seen
+        && trimmed
+            .parse::<f64>()
+            .is_ok_and(|a| a.is_finite() && (0.0..=1.0).contains(&a))
+}
+
+fn is_valid_selection_color(value: &str) -> bool {
+    if is_valid_hex_color(value) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').collect();
+        return parts.len() == 3 && parts.iter().all(|p| is_valid_rgb_byte(p));
+    }
+    if let Some(inner) = lower.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').collect();
+        return parts.len() == 4
+            && parts[..3].iter().all(|p| is_valid_rgb_byte(p))
+            && is_valid_alpha(parts[3]);
+    }
+    false
+}
+
+fn validate_custom_themes(themes: &BTreeMap<String, CustomTheme>) -> AppResult<()> {
+    for (id, theme) in themes {
+        let hex_fields: &[(&str, &str)] = &[
+            ("background", &theme.background),
+            ("foreground", &theme.foreground),
+            ("cursor", &theme.cursor),
+            ("black", &theme.black),
+            ("red", &theme.red),
+            ("green", &theme.green),
+            ("yellow", &theme.yellow),
+            ("blue", &theme.blue),
+            ("magenta", &theme.magenta),
+            ("cyan", &theme.cyan),
+            ("white", &theme.white),
+            ("bright_black", &theme.bright_black),
+            ("bright_red", &theme.bright_red),
+            ("bright_green", &theme.bright_green),
+            ("bright_yellow", &theme.bright_yellow),
+            ("bright_blue", &theme.bright_blue),
+            ("bright_magenta", &theme.bright_magenta),
+            ("bright_cyan", &theme.bright_cyan),
+            ("bright_white", &theme.bright_white),
+        ];
+        for (field, value) in hex_fields {
+            if !is_valid_hex_color(value) {
+                return Err(AppError::Config(format!(
+                    "custom_themes.{id}.{field} has invalid hex color: {value}"
+                )));
+            }
+        }
+        if let Some(sel) = &theme.selection_background {
+            if !is_valid_selection_color(sel) {
+                return Err(AppError::Config(format!(
+                    "custom_themes.{id}.selection_background has invalid color: {sel}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config(cfg: &AppConfig) -> AppResult<PrivacyFilter> {
     let filter = PrivacyFilter::new(cfg.history.ignore_leading_space, &cfg.history.ignore_patterns)?;
 
@@ -201,6 +296,21 @@ pub fn validate_config(cfg: &AppConfig) -> AppResult<PrivacyFilter> {
             "general.notify_after_secs must be at most 86400 (got {notify_after_secs})"
         )));
     }
+
+    for (idx, profile) in cfg.profiles.iter().enumerate() {
+        if profile.name.trim().is_empty() {
+            return Err(AppError::Config(format!(
+                "profiles[{idx}].name cannot be empty"
+            )));
+        }
+        if profile.command.trim().is_empty() {
+            return Err(AppError::Config(format!(
+                "profiles[{idx}].command cannot be empty"
+            )));
+        }
+    }
+
+    validate_custom_themes(&cfg.custom_themes)?;
 
     Ok(filter)
 }
@@ -266,7 +376,7 @@ fn is_config_toml_path(path: &Path) -> bool {
 pub struct ConfigManager {
     path: PathBuf,
     current: Arc<RwLock<AppConfig>>,
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
@@ -308,7 +418,7 @@ impl ConfigManager {
         Ok(Self {
             path,
             current: Arc::new(RwLock::new(initial)),
-            write_lock: Mutex::new(()),
+            write_lock: Arc::new(Mutex::new(())),
             watcher: Mutex::new(None),
         })
     }
@@ -338,10 +448,25 @@ impl ConfigManager {
     }
 
     pub fn update(&self, new_cfg: AppConfig) -> AppResult<AppConfig> {
+        self.update_with(new_cfg, |_, _| {})
+    }
+
+    pub fn update_with<F>(&self, mut new_cfg: AppConfig, on_applied: F) -> AppResult<AppConfig>
+    where
+        F: FnOnce(&AppConfig, PrivacyFilter),
+    {
         let _guard = self.write_lock.lock();
-        let _filter = validate_config(&new_cfg)?;
+        if new_cfg.profiles.is_empty() {
+            let existing = self.current.read().profiles.clone();
+            if existing.is_empty() {
+                return Err(AppError::Config("profiles cannot be empty".to_string()));
+            }
+            new_cfg.profiles = existing;
+        }
+        let filter = validate_config(&new_cfg)?;
         write_config_atomically(&self.path, &new_cfg)?;
         *self.current.write() = new_cfg.clone();
+        on_applied(&new_cfg, filter);
         Ok(new_cfg)
     }
 
@@ -383,6 +508,7 @@ impl ConfigManager {
 
         let config_path = self.path.clone();
         let current = Arc::clone(&self.current);
+        let write_lock = Arc::clone(&self.write_lock);
         let spawn_res = std::thread::Builder::new()
             .name("zysecmd-config-watcher".to_string())
             .spawn(move || {
@@ -395,6 +521,9 @@ impl ConfigManager {
                         }
                     }
 
+                    // Serialize disk read + validation + in-memory swap + emit with update_with()
+                    // so a stale watcher snapshot can never overwrite a concurrent config_update.
+                    let _guard = write_lock.lock();
                     let text = match fs::read_to_string(&config_path) {
                         Ok(content) => content,
                         Err(err) => {
@@ -496,11 +625,22 @@ pub fn is_allowed_external(target: &str) -> bool {
     }
 
     let bytes = trimmed.as_bytes();
+    // Block UNC shares (\\server\share, //server/share) and Windows device paths (\\?\, \\.\).
+    if matches!(bytes, [b'\\' | b'/', b'\\' | b'/', ..]) {
+        return false;
+    }
+
     let has_windows_drive = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if !has_windows_drive && trimmed.contains(':') {
+    // Reject any colon outside the Windows drive prefix (blocks schemes and NTFS ADS streams).
+    let colon_blocked = if has_windows_drive {
+        trimmed[2..].contains(':')
+    } else {
+        trimmed.contains(':')
+    };
+    if colon_blocked {
         return false;
     }
 
@@ -697,6 +837,65 @@ mod tests {
         edge_ok.general.notify_after_secs = 86_400;
         assert!(validate_config(&edge_ok).is_ok());
 
+        // Blank profile name/command must be rejected.
+        let mut blank_name = edge_ok.clone();
+        blank_name.profiles[0].name = "   ".to_string();
+        assert!(validate_config(&blank_name).is_err());
+
+        let mut blank_cmd = edge_ok.clone();
+        blank_cmd.profiles[0].command = "".to_string();
+        assert!(validate_config(&blank_cmd).is_err());
+
+        // Empty profiles in update preserves existing non-empty profiles.
+        let mut empty_profiles = edge_ok.clone();
+        empty_profiles.profiles.clear();
+        let saved = manager.update(empty_profiles).expect("preserve existing profiles");
+        assert_eq!(saved.profiles.len(), 2);
+        assert_eq!(manager.get().profiles.len(), 2);
+
+        // Invalid custom theme colors must be rejected; valid hex and rgba selection allowed.
+        let mut good_theme = edge_ok.clone();
+        good_theme.custom_themes.insert(
+            "valid".to_string(),
+            CustomTheme {
+                name: "Valid".to_string(),
+                background: "#0f172a".to_string(),
+                foreground: "#fff".to_string(),
+                cursor: "#2dd4bfcc".to_string(),
+                selection_background: Some("rgba(56, 189, 248, 0.3)".to_string()),
+                black: "#000000".to_string(),
+                red: "#ff0000".to_string(),
+                green: "#00ff00".to_string(),
+                yellow: "#ffff00".to_string(),
+                blue: "#0000ff".to_string(),
+                magenta: "#ff00ff".to_string(),
+                cyan: "#00ffff".to_string(),
+                white: "#ffffff".to_string(),
+                bright_black: "#555555".to_string(),
+                bright_red: "#ff5555".to_string(),
+                bright_green: "#55ff55".to_string(),
+                bright_yellow: "#ffff55".to_string(),
+                bright_blue: "#5555ff".to_string(),
+                bright_magenta: "#ff55ff".to_string(),
+                bright_cyan: "#55ffff".to_string(),
+                bright_white: "#ffffff".to_string(),
+            },
+        );
+        assert!(validate_config(&good_theme).is_ok());
+
+        let mut bad_hex = good_theme.clone();
+        bad_hex.custom_themes.get_mut("valid").unwrap().background =
+            "#0f172a; background: url(evil)".to_string();
+        assert!(validate_config(&bad_hex).is_err());
+
+        let mut bad_sel = good_theme;
+        bad_sel
+            .custom_themes
+            .get_mut("valid")
+            .unwrap()
+            .selection_background = Some("rgba(300, 0, 0, 0.5)".to_string());
+        assert!(validate_config(&bad_sel).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -707,10 +906,26 @@ mod tests {
         let unsafe_bat = dir.join("evil.bat");
         let unsafe_ps1 = dir.join("evil.ps1");
         let unsafe_exe = dir.join("evil.exe");
+        let unsafe_url = dir.join("evil.url");
+        let unsafe_wsh = dir.join("evil.wsh");
+        let unsafe_cpl = dir.join("evil.cpl");
+        let unsafe_msc = dir.join("evil.msc");
+        let unsafe_msp = dir.join("evil.msp");
+        let unsafe_chm = dir.join("evil.chm");
+        let unsafe_jar = dir.join("evil.jar");
+        let unsafe_scf = dir.join("evil.scf");
         fs::write(&safe_file, "hello").expect("write safe file");
         fs::write(&unsafe_bat, "@echo off").expect("write bat file");
         fs::write(&unsafe_ps1, "Write-Host hi").expect("write ps1 file");
         fs::write(&unsafe_exe, "MZ").expect("write exe file");
+        fs::write(&unsafe_url, "[InternetShortcut]").expect("write url file");
+        fs::write(&unsafe_wsh, "wsh").expect("write wsh file");
+        fs::write(&unsafe_cpl, "cpl").expect("write cpl file");
+        fs::write(&unsafe_msc, "msc").expect("write msc file");
+        fs::write(&unsafe_msp, "msp").expect("write msp file");
+        fs::write(&unsafe_chm, "chm").expect("write chm file");
+        fs::write(&unsafe_jar, "jar").expect("write jar file");
+        fs::write(&unsafe_scf, "scf").expect("write scf file");
 
         assert!(is_allowed_external("https://example.com"));
         assert!(is_allowed_external("HTTPS://example.com/path?a=1#b"));
@@ -730,9 +945,27 @@ mod tests {
         assert!(!is_allowed_external("ms-msdt:/id PCWDiagnostic"));
         assert!(!is_allowed_external("cmd:/c whoami"));
         assert!(!is_allowed_external(r"C:\evil.bat"));
+        assert!(!is_allowed_external(r"C:\dir\evil.bat::$DATA"));
+        assert!(!is_allowed_external(r"C:\dir\notes.txt:stream"));
+        assert!(!is_allowed_external(&format!(
+            "{}:stream",
+            safe_file.to_string_lossy()
+        )));
+        assert!(!is_allowed_external(r"\\server\share\file.txt"));
+        assert!(!is_allowed_external("//server/share/file.txt"));
+        assert!(!is_allowed_external(r"\\?\C:\foo"));
+        assert!(!is_allowed_external(r"\\.\pipe\foo"));
         assert!(!is_allowed_external(&unsafe_bat.to_string_lossy()));
         assert!(!is_allowed_external(&unsafe_ps1.to_string_lossy()));
         assert!(!is_allowed_external(&unsafe_exe.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_url.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_wsh.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_cpl.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_msc.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_msp.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_chm.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_jar.to_string_lossy()));
+        assert!(!is_allowed_external(&unsafe_scf.to_string_lossy()));
 
         let _ = fs::remove_dir_all(&dir);
     }

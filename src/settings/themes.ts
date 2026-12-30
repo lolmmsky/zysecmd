@@ -129,6 +129,38 @@ export const BUILTIN_THEMES: Record<string, TerminalTheme> = {
   },
 };
 
+const STRICT_HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const STRICT_RGB_RE =
+  /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(\d*\.?\d+))?\s*\)$/i;
+const STRICT_NUMBER_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
+
+function isSafeHexColor(value: unknown): value is string {
+  return typeof value === 'string' && STRICT_HEX_RE.test(value);
+}
+
+function isSafeSelectionColor(value: unknown): value is string {
+  if (isSafeHexColor(value)) return true;
+  if (typeof value !== 'string') return false;
+  const match = STRICT_RGB_RE.exec(value);
+  if (!match) return false;
+  const isRgba = value.toLowerCase().startsWith('rgba(');
+  const hasAlpha = match[4] !== undefined;
+  if (isRgba !== hasAlpha) return false;
+  const r = Number.parseInt(match[1], 10);
+  const g = Number.parseInt(match[2], 10);
+  const b = Number.parseInt(match[3], 10);
+  if (r > 255 || g > 255 || b > 255) return false;
+  if (hasAlpha) {
+    const a = Number.parseFloat(match[4]);
+    if (!Number.isFinite(a) || a < 0 || a > 1) return false;
+  }
+  return true;
+}
+
+function safeHexOrFallback(value: unknown, fallback: string): string {
+  return isSafeHexColor(value) ? value : fallback;
+}
+
 function parseHexRgb(color: string): [number, number, number] | null {
   const trimmed = color.trim();
   const shortMatch = /^#([0-9a-fA-F]{3})$/.exec(trimmed);
@@ -236,31 +268,36 @@ export function resolveTheme(
 
   const custom = customThemes?.[id];
   if (custom) {
-    const isDark = isDarkColor(custom.background);
+    const base = BUILTIN_THEMES['zyse-dark'];
+    const background = safeHexOrFallback(custom.background, base.background);
+    const isDark = isDarkColor(background);
+    const selectionBackground = isSafeSelectionColor(custom.selection_background)
+      ? custom.selection_background
+      : defaultSelectionBg(isDark);
     return {
       id,
       name: custom.name || id,
       isDark,
-      background: custom.background,
-      foreground: custom.foreground,
-      cursor: custom.cursor,
-      selectionBackground: custom.selection_background || defaultSelectionBg(isDark),
-      black: custom.black,
-      red: custom.red,
-      green: custom.green,
-      yellow: custom.yellow,
-      blue: custom.blue,
-      magenta: custom.magenta,
-      cyan: custom.cyan,
-      white: custom.white,
-      brightBlack: custom.bright_black,
-      brightRed: custom.bright_red,
-      brightGreen: custom.bright_green,
-      brightYellow: custom.bright_yellow,
-      brightBlue: custom.bright_blue,
-      brightMagenta: custom.bright_magenta,
-      brightCyan: custom.bright_cyan,
-      brightWhite: custom.bright_white,
+      background,
+      foreground: safeHexOrFallback(custom.foreground, base.foreground),
+      cursor: safeHexOrFallback(custom.cursor, base.cursor),
+      selectionBackground,
+      black: safeHexOrFallback(custom.black, base.black),
+      red: safeHexOrFallback(custom.red, base.red),
+      green: safeHexOrFallback(custom.green, base.green),
+      yellow: safeHexOrFallback(custom.yellow, base.yellow),
+      blue: safeHexOrFallback(custom.blue, base.blue),
+      magenta: safeHexOrFallback(custom.magenta, base.magenta),
+      cyan: safeHexOrFallback(custom.cyan, base.cyan),
+      white: safeHexOrFallback(custom.white, base.white),
+      brightBlack: safeHexOrFallback(custom.bright_black, base.brightBlack),
+      brightRed: safeHexOrFallback(custom.bright_red, base.brightRed),
+      brightGreen: safeHexOrFallback(custom.bright_green, base.brightGreen),
+      brightYellow: safeHexOrFallback(custom.bright_yellow, base.brightYellow),
+      brightBlue: safeHexOrFallback(custom.bright_blue, base.brightBlue),
+      brightMagenta: safeHexOrFallback(custom.bright_magenta, base.brightMagenta),
+      brightCyan: safeHexOrFallback(custom.bright_cyan, base.brightCyan),
+      brightWhite: safeHexOrFallback(custom.bright_white, base.brightWhite),
     };
   }
 
@@ -403,16 +440,39 @@ function parseTopLevelDictEntries(dictBody: string): Map<string, string> {
   return map;
 }
 
+function stripXmlComments(xml: string): string {
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < xml.length) {
+    const start = xml.indexOf('<!--', pos);
+    if (start < 0) {
+      parts.push(xml.slice(pos));
+      break;
+    }
+    parts.push(xml.slice(pos, start));
+    const end = xml.indexOf('-->', start + 4);
+    if (end < 0) {
+      throw new Error('iTerm plist XML 无效：未闭合的注释');
+    }
+    pos = end + 3;
+  }
+  return parts.join('');
+}
+
 function parseColorChannel(colorDictBody: string, componentName: string, entryName: string): number {
   const escaped = componentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(
-    `<key>\\s*${escaped}\\s*</key>\\s*<(?:real|integer)>\\s*([^<]+?)\\s*</(?:real|integer)>`,
+    `<key>\\s*${escaped}\\s*</key>\\s*<(real|integer)>\\s*([^<]+?)\\s*</\\1>`,
   );
   const match = re.exec(colorDictBody);
   if (!match) {
     throw new Error(`iTerm 配色缺少 ${entryName} 的 ${componentName}`);
   }
-  const value = Number.parseFloat(match[1]);
+  const rawNum = match[2].trim();
+  if (!STRICT_NUMBER_RE.test(rawNum)) {
+    throw new Error(`iTerm 配色 ${entryName} 的 ${componentName} 不是有效数字`);
+  }
+  const value = Number.parseFloat(rawNum);
   if (!Number.isFinite(value)) {
     throw new Error(`iTerm 配色 ${entryName} 的 ${componentName} 不是有效数字`);
   }
@@ -433,7 +493,7 @@ function parseItermColorEntry(entries: Map<string, string>, entryName: string): 
 }
 
 export function importItermColors(plistXml: string, name = 'Imported iTerm Theme'): TerminalTheme {
-  const cleaned = plistXml.replace(/<!--[\s\S]*?-->/g, '');
+  const cleaned = stripXmlComments(plistXml);
   const rootOpen = cleaned.indexOf('<dict>');
   if (rootOpen < 0) {
     throw new Error('iTerm plist XML 无效：未找到根 <dict> 节点');
@@ -499,6 +559,7 @@ export function applyThemeCssVars(theme: TerminalTheme, opacity: number): void {
     ? mixHex(theme.background, '#FFFFFF', 0.18)
     : mixHex(theme.background, '#0F172A', 0.22);
   const fgMuted = mixHex(theme.foreground, theme.background, 0.38);
+  const accentFg = isDarkColor(theme.cursor) ? '#F8FAFC' : '#0B1220';
 
   root.style.colorScheme = theme.isDark ? 'dark' : 'light';
   root.style.setProperty('--bg', theme.background);
@@ -509,6 +570,7 @@ export function applyThemeCssVars(theme: TerminalTheme, opacity: number): void {
   root.style.setProperty('--fg', theme.foreground);
   root.style.setProperty('--fg-muted', fgMuted);
   root.style.setProperty('--accent', theme.cursor);
+  root.style.setProperty('--accent-fg', accentFg);
   root.style.setProperty('--accent-alt', theme.blue);
   root.style.setProperty('--danger', theme.red);
   root.style.setProperty(

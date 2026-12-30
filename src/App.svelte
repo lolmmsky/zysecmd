@@ -726,7 +726,10 @@
       closeOverlays(true);
       return;
     }
-    if (!appConfig) return;
+    if (!appConfig) {
+      showTransientStatus('配置尚未加载，请稍后再试');
+      return;
+    }
     closeSearch(false);
     commandPaletteOpen = false;
     launchConfigsOpen = false;

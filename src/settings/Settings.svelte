@@ -155,7 +155,9 @@
     return `${base}-${idx}`;
   }
 
-  function applyImportedTheme() {
+  const MAX_THEME_FILE_BYTES = 1024 * 1024;
+
+  function applyImportedTheme(fallbackName?: string) {
     importError = null;
     importSuccess = null;
     const raw = importText.trim();
@@ -164,10 +166,11 @@
       return;
     }
     try {
+      const resolvedName = importName.trim() || fallbackName || 'Imported iTerm Theme';
       const parsed =
         importFormat === 'wt'
           ? importWindowsTerminalTheme(raw)
-          : importItermColors(raw, importName.trim() || 'Imported iTerm Theme');
+          : importItermColors(raw, resolvedName);
       const id = uniqueThemeId(parsed.name);
       draft.custom_themes = {
         ...draft.custom_themes,
@@ -188,19 +191,23 @@
     if (!file) return;
     importError = null;
     importSuccess = null;
+    if (file.size > MAX_THEME_FILE_BYTES) {
+      importError = '主题文件过大（最大支持 1 MB）';
+      input.value = '';
+      return;
+    }
     try {
       const text = await file.text();
       importText = text;
       const lowerName = file.name.toLowerCase();
+      let derivedName: string | undefined;
       if (lowerName.endsWith('.itermcolors') || lowerName.endsWith('.plist') || lowerName.endsWith('.xml')) {
         importFormat = 'iterm';
-        if (!importName.trim()) {
-          importName = file.name.replace(/\.(itermcolors|plist|xml)$/i, '');
-        }
+        derivedName = file.name.replace(/\.(itermcolors|plist|xml)$/i, '');
       } else {
         importFormat = 'wt';
       }
-      applyImportedTheme();
+      applyImportedTheme(derivedName);
     } catch (err) {
       importError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -254,10 +261,32 @@
     draft.keybindings = next;
   }
 
+  function parseRequiredNumber(value: unknown, label: string): number {
+    if (value === null || value === undefined || value === '') {
+      throw new Error(`"${label}" 不能为空`);
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+      throw new Error(`"${label}" 必须是有效数字`);
+    }
+    return num;
+  }
+
   async function handleSave() {
     clearFeedback();
     saving = true;
     try {
+      const notifyAfterSecs = parseRequiredNumber(
+        draft.general.notify_after_secs,
+        '后台命令通知阈值',
+      );
+      const fontSize = parseRequiredNumber(draft.appearance.font_size, '字号');
+      const lineHeight = parseRequiredNumber(draft.appearance.line_height, '行高');
+      const opacity = parseRequiredNumber(draft.appearance.opacity, '背景不透明度');
+      const retentionDays = parseRequiredNumber(
+        draft.history.retention_days,
+        '命令流水保留天数',
+      );
       const patterns = ignorePatternsText
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -265,17 +294,17 @@
       const payload: AppConfig = {
         general: {
           ...draft.general,
-          notify_after_secs: Number(draft.general.notify_after_secs),
+          notify_after_secs: notifyAfterSecs,
         },
         appearance: {
           ...draft.appearance,
-          font_size: Number(draft.appearance.font_size),
-          line_height: Number(draft.appearance.line_height),
-          opacity: Number(draft.appearance.opacity),
+          font_size: fontSize,
+          line_height: lineHeight,
+          opacity,
         },
         history: {
           ...draft.history,
-          retention_days: Number(draft.history.retention_days),
+          retention_days: retentionDays,
           ignore_patterns: patterns,
         },
         profiles: draft.profiles.map((p) => ({ ...p, args: [...p.args] })),
@@ -421,7 +450,7 @@
             </label>
 
             <label class="field">
-              <span class="field-label">后台命令通知阈值（秒，0 表示不限）</span>
+              <span class="field-label">后台命令通知阈值（秒，0 表示关闭通知）</span>
               <input
                 type="number"
                 class="control narrow"
@@ -519,7 +548,7 @@
                 bind:value={importText}
               ></textarea>
               <div class="import-footer">
-                <button type="button" class="btn btn-secondary btn-compact" onclick={applyImportedTheme}>
+                <button type="button" class="btn btn-secondary btn-compact" onclick={() => applyImportedTheme()}>
                   解析并导入
                 </button>
                 {#if importError}
@@ -1264,7 +1293,7 @@
 
   .btn-primary {
     background-color: var(--accent);
-    color: #0b1220;
+    color: var(--accent-fg, #0b1220);
   }
 
   .btn-primary:hover:not(:disabled) {

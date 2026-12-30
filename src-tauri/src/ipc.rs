@@ -1,6 +1,5 @@
 use crate::config::{
-    apply_config_to_handles, emit_config_changed, validate_config, AppConfig, AppStateHandles,
-    ConfigManager,
+    apply_config_to_handles, emit_config_changed, AppConfig, AppStateHandles, ConfigManager,
 };
 use crate::error::{AppError, AppResult};
 use crate::pty::manager::{PtyManager, SpawnResult};
@@ -267,11 +266,11 @@ pub fn config_update(
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> AppResult<AppConfig> {
-    let filter = validate_config(&config)?;
-    let saved = state.config_manager.update(config)?;
-    apply_config_to_handles(&saved, filter, &state.handles());
-    emit_config_changed(&app, &saved);
-    Ok(saved)
+    let handles = state.handles();
+    state.config_manager.update_with(config, |saved, filter| {
+        apply_config_to_handles(saved, filter, &handles);
+        emit_config_changed(&app, saved);
+    })
 }
 
 #[tauri::command]
