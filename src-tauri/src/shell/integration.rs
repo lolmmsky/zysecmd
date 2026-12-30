@@ -89,7 +89,7 @@ pub fn build_launch_spec(profile: &ShellProfile, scripts: &IntegrationScripts) -
             env.push(("PROMPT".to_string(), CMD_PROMPT.to_string()));
         }
         ShellKind::PowerShell => {
-            let escaped = scripts.ps1_path.to_string_lossy().replace('\'', "''");
+            let escaped = escape_ps_single_quoted(&scripts.ps1_path.to_string_lossy());
             args.push("-NoExit".to_string());
             args.push("-Command".to_string());
             args.push(format!(". '{escaped}'"));
@@ -108,6 +108,17 @@ pub fn build_launch_spec(profile: &ShellProfile, scripts: &IntegrationScripts) -
     }
 
     LaunchSpec { args, env, kind }
+}
+
+fn escape_ps_single_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -208,6 +219,18 @@ mod tests {
                 "-Command",
                 r". 'C:\Users\o''brien\AppData\Roaming\zysecmd\shell-integration\zysecmd.ps1'"
             ]
+        );
+
+        let curly_scripts = IntegrationScripts {
+            ps1_path: PathBuf::from(
+                "C:\\Users\\a\u{2018}b\u{2019}c\u{201A}d\u{201B}e\\zysecmd.ps1",
+            ),
+            bash_path: sample_scripts().bash_path,
+        };
+        let curly_spec = build_launch_spec(&profile, &curly_scripts);
+        assert_eq!(
+            curly_spec.args[3],
+            ". 'C:\\Users\\a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e\\zysecmd.ps1'"
         );
     }
 

@@ -118,23 +118,24 @@ fn find_git_bash_in_root(root: &Path, exists: &impl Fn(&Path) -> bool) -> Option
 fn parse_reg_install_path(output: &str) -> Option<PathBuf> {
     for line in output.lines() {
         let trimmed = line.trim();
-        if !trimmed.to_ascii_lowercase().starts_with("installpath") {
+        let mut parts = trimmed.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("installpath") {
             continue;
         }
-        let mut parts = trimmed.splitn(3, |c: char| c.is_whitespace());
-        let _name = parts.next()?;
-        let rest = parts.next()?.trim_start();
-        let value = if rest.eq_ignore_ascii_case("REG_SZ")
-            || rest.eq_ignore_ascii_case("REG_EXPAND_SZ")
-        {
-            parts.next()?.trim()
-        } else {
-            let after_type = trimmed
-                .split_once("REG_SZ")
-                .or_else(|| trimmed.split_once("REG_EXPAND_SZ"))?
-                .1;
-            after_type.trim()
+        let Some(reg_type) = parts.next() else {
+            continue;
         };
+        if !reg_type.eq_ignore_ascii_case("REG_SZ")
+            && !reg_type.eq_ignore_ascii_case("REG_EXPAND_SZ")
+        {
+            continue;
+        }
+        // Slice after name and type tokens so spaces (or literal REG_SZ) inside the path survive.
+        let after_name_trimmed = trimmed[name.len()..].trim_start();
+        let value = after_name_trimmed[reg_type.len()..].trim();
         if !value.is_empty() {
             return Some(PathBuf::from(value));
         }
@@ -154,7 +155,13 @@ fn hidden_command(program: &str) -> std::process::Command {
 #[cfg(windows)]
 fn find_in_path(exe: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
+    find_in_path_var(&path_var, exe)
+}
+
+#[cfg(any(windows, test))]
+fn find_in_path_var(path_var: &std::ffi::OsStr, exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(exe))
         .find(|candidate| candidate.is_file())
 }
@@ -316,11 +323,54 @@ mod tests {
 
     #[test]
     fn parse_reg_install_path_extracts_git_root() {
-        let output = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\GitForWindows\r\n    InstallPath    REG_SZ    D:\\Program Files\\Git\r\n";
+        let output = concat!(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\GitForWindows\r\n",
+            "    InstallPathExtra    REG_SZ    C:\\Wrong\\Git\r\n",
+            "    InstallPath    REG_SZ    D:\\Program Files\\Git\r\n",
+        );
         assert_eq!(
             parse_reg_install_path(output),
             Some(PathBuf::from(r"D:\Program Files\Git"))
         );
+
+        let expand = "    InstallPath   REG_EXPAND_SZ   C:\\My Tools\\REG_SZ Git\r\n";
+        assert_eq!(
+            parse_reg_install_path(expand),
+            Some(PathBuf::from(r"C:\My Tools\REG_SZ Git"))
+        );
+
+        assert_eq!(
+            parse_reg_install_path("    InstallPathExtra    REG_SZ    C:\\Wrong\\Git\r\n"),
+            None
+        );
         assert_eq!(parse_reg_install_path("ERROR: unable to find key"), None);
+    }
+
+    #[test]
+    fn find_in_path_var_skips_empty_segments() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("zysecmd-path-test-{unique}"));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_exe = temp_dir.join("zyse-fake-tool.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+
+        let empty_only = std::ffi::OsString::from(";;");
+        assert_eq!(find_in_path_var(&empty_only, "Cargo.toml"), None);
+
+        let with_empty = std::env::join_paths([
+            std::path::PathBuf::new(),
+            temp_dir.clone(),
+            std::path::PathBuf::new(),
+        ])
+        .unwrap();
+        assert_eq!(
+            find_in_path_var(&with_empty, "zyse-fake-tool.exe"),
+            Some(fake_exe)
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

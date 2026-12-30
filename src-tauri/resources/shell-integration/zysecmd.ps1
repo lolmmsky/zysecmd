@@ -25,8 +25,11 @@ function global:prompt {
         $global:__ZyseCmdHasRun = $false
     }
 
-    $__cwd = $PWD.ProviderPath
-    $__prefix += "${__esc}]7;file:///${__cwd}${__bel}${__esc}]133;A${__bel}"
+    if ($PWD.Provider.Name -eq 'FileSystem') {
+        $__cwd = $PWD.ProviderPath
+        $__prefix += "${__esc}]7;file:///${__cwd}${__bel}"
+    }
+    $__prefix += "${__esc}]133;A${__bel}"
 
     $__promptText = if ($global:__ZyseCmdOrigPrompt) {
         $global:LASTEXITCODE = $__lastExit
@@ -55,10 +58,13 @@ if (Get-Module -Name PSReadLine) {
                 }
                 $global:__ZyseCmdHasRun = $true
             } catch {}
-            if ($__zyseOrigHandler) {
+            if ($__zyseOrigHandler -is [scriptblock]) {
                 return (& $__zyseOrigHandler $line)
+            } elseif ($null -ne $__zyseOrigHandler) {
+                return $__zyseOrigHandler.Invoke($line)
+            } else {
+                return $true
             }
-            return $true
         }.GetNewClosure())
     } catch {}
 }
