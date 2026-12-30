@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod config;
 pub mod context_menu;
 pub mod error;
@@ -23,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_window_state::StateFlags;
 
 const LOG_RETENTION_FILES: usize = 7;
 
@@ -155,8 +157,15 @@ pub fn run() {
             });
     }
     let initial_args: Vec<String> = std::env::args().collect();
+    let initial_cwd = context_menu::parse_cwd_from_args(&initial_args);
+    let launched_via_autostart = autostart::is_autostart_arg(&initial_args);
+    let start_hidden =
+        launched_via_autostart && initial_cfg.general.minimize_to_tray && initial_cwd.is_none();
+    if start_hidden {
+        tracing::info!("launched with --autostart; starting hidden in system tray");
+    }
     let mut initial_bootstrap = HashMap::<String, WindowBootstrap>::new();
-    if let Some(cwd) = context_menu::parse_cwd_from_args(&initial_args) {
+    if let Some(cwd) = initial_cwd {
         tracing::info!("initial launch cwd from CLI: {cwd}");
         initial_bootstrap.insert(
             "main".to_string(),
@@ -180,6 +189,7 @@ pub fn run() {
         capture_from_shell: Arc::new(AtomicBool::new(initial_cfg.history.capture_from_shell)),
         config_manager,
         app_exiting: Arc::new(AtomicBool::new(false)),
+        initial_start_hidden: AtomicBool::new(start_hidden),
     };
     let watcher_manager = Arc::clone(&app_state.config_manager);
     let watcher_handles = app_state.handles();
@@ -230,11 +240,24 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_filter(|label| label == "main")
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
                 .build(),
         )
         .manage(app_state)
         .setup(move |app| {
             watcher_manager.start_watcher(app.handle().clone(), watcher_handles);
+            if let Some(main_win) = app.get_webview_window("main") {
+                if start_hidden {
+                    if let Err(err) = main_win.hide() {
+                        tracing::warn!("failed to hide main window on autostart: {err}");
+                    }
+                } else {
+                    if let Err(err) = main_win.show() {
+                        tracing::warn!("failed to show main window on launch: {err}");
+                    }
+                    let _ = main_win.set_focus();
+                }
+            }
 
             let show_item = MenuItemBuilder::with_id("show", "显示 zysecmd").build(app)?;
             let new_window_item = MenuItemBuilder::with_id("new_window", "新建窗口").build(app)?;
@@ -390,6 +413,8 @@ pub fn run() {
             ipc::app_quit_now,
             ipc::context_menu_status,
             ipc::context_menu_set,
+            ipc::autostart_status,
+            ipc::autostart_set,
             ipc::fs_list_dir,
             ipc::fs_resolve_dir,
         ])

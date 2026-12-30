@@ -34,6 +34,7 @@ pub struct AppBootstrapPayload {
     pub profiles: Vec<ShellProfile>,
     pub bootstrap: Option<WindowBootstrap>,
     pub layout_json: Option<String>,
+    pub start_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +62,7 @@ pub struct AppState {
     pub capture_from_shell: Arc<AtomicBool>,
     pub config_manager: Arc<ConfigManager>,
     pub app_exiting: Arc<AtomicBool>,
+    pub initial_start_hidden: AtomicBool,
 }
 
 impl AppState {
@@ -355,11 +357,18 @@ pub fn app_bootstrap(
         None
     };
 
+    let start_hidden = if label == "main" {
+        state.initial_start_hidden.swap(false, Ordering::SeqCst)
+    } else {
+        false
+    };
+
     Ok(AppBootstrapPayload {
         config,
         profiles,
         bootstrap,
         layout_json,
+        start_hidden,
     })
 }
 
@@ -367,6 +376,9 @@ pub fn show_and_focus_main(app: &AppHandle, suppress_default_tab: bool) -> AppRe
     let Some(main_win) = app.get_webview_window("main") else {
         return Ok(false);
     };
+    if let Some(state) = app.try_state::<AppState>() {
+        state.initial_start_hidden.store(false, Ordering::SeqCst);
+    }
     main_win
         .show()
         .map_err(|e| AppError::Tauri(e.to_string()))?;
@@ -415,6 +427,20 @@ pub async fn context_menu_set(enabled: bool) -> AppResult<crate::context_menu::C
     tauri::async_runtime::spawn_blocking(move || crate::context_menu::set_registered(enabled))
         .await
         .map_err(|e| AppError::Config(format!("failed to update context menu: {e}")))?
+}
+
+#[tauri::command]
+pub async fn autostart_status() -> AppResult<crate::autostart::AutostartStatus> {
+    tauri::async_runtime::spawn_blocking(crate::autostart::status)
+        .await
+        .map_err(|e| AppError::Config(format!("failed to check autostart status: {e}")))?
+}
+
+#[tauri::command]
+pub async fn autostart_set(enabled: bool) -> AppResult<crate::autostart::AutostartStatus> {
+    tauri::async_runtime::spawn_blocking(move || crate::autostart::set_enabled(enabled))
+        .await
+        .map_err(|e| AppError::Config(format!("failed to update autostart setting: {e}")))?
 }
 
 #[tauri::command]

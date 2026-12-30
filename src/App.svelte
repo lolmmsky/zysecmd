@@ -1760,7 +1760,7 @@
     void currentWin
       .isFocused()
       .then((focused) => {
-        if (!cancelled) {
+        if (!cancelled && !windowHidden) {
           windowFocused = focused;
         }
       })
@@ -1799,6 +1799,10 @@
       try {
         const boot = await appBootstrap();
         if (cancelled) return;
+        if (windowLabel === 'main' && boot.startHidden) {
+          windowHidden = true;
+          windowFocused = false;
+        }
         detectedProfiles = boot.profiles;
         if (!appConfig) {
           applyConfig(boot.config);

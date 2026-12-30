@@ -144,6 +144,7 @@ export interface AppBootstrapPayload {
   profiles: ShellProfile[];
   bootstrap: WindowBootstrap | null;
   layoutJson: string | null;
+  startHidden?: boolean;
 }
 
 export interface OpenCwdEvent {
@@ -157,6 +158,14 @@ export interface WindowShownEvent {
 export interface ContextMenuStatus {
   supported: boolean;
   registered: boolean;
+  exePath: string;
+}
+
+export interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  platform: string;
+  location: string;
   exePath: string;
 }
 
@@ -351,6 +360,14 @@ export async function contextMenuStatus(): Promise<ContextMenuStatus> {
 
 export async function contextMenuSet(enabled: boolean): Promise<ContextMenuStatus> {
   return invoke<ContextMenuStatus>('context_menu_set', { enabled });
+}
+
+export async function autostartStatus(): Promise<AutostartStatus> {
+  return invoke<AutostartStatus>('autostart_status');
+}
+
+export async function autostartSet(enabled: boolean): Promise<AutostartStatus> {
+  return invoke<AutostartStatus>('autostart_set', { enabled });
 }
 
 export async function fsListDir(

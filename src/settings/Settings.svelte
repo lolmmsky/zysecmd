@@ -1,12 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    autostartSet,
+    autostartStatus,
     configOpenFile,
     configUpdate,
     contextMenuSet,
     contextMenuStatus,
     historyClear,
     type AppConfig,
+    type AutostartStatus,
     type ContextMenuStatus,
     type CursorStyle,
     type RestoreSessionMode,
@@ -79,6 +82,13 @@
   let contextMenuError = $state<string | null>(null);
   let contextMenuSuccess = $state<string | null>(null);
 
+  let autostart = $state<AutostartStatus | null>(null);
+  let autostartLoading = $state(false);
+  let autostartBusy = $state(false);
+  let autostartError = $state<string | null>(null);
+  let autostartSuccess = $state<string | null>(null);
+  let mounted = true;
+
   let confirmClearHistory = $state(false);
   let clearingHistory = $state(false);
 
@@ -150,9 +160,55 @@
   }
 
   onMount(() => {
+    mounted = true;
     modalEl?.focus();
     void loadContextMenuStatus();
+    void loadAutostartStatus();
+    return () => {
+      mounted = false;
+    };
   });
+
+  async function loadAutostartStatus() {
+    autostartLoading = true;
+    autostartError = null;
+    try {
+      const next = await autostartStatus();
+      if (!mounted) return;
+      autostart = next;
+    } catch (err) {
+      if (!mounted) return;
+      autostartError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (mounted) {
+        autostartLoading = false;
+      }
+    }
+  }
+
+  async function handleToggleAutostart(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const desired = input.checked;
+    autostartBusy = true;
+    autostartError = null;
+    autostartSuccess = null;
+    try {
+      const updated = await autostartSet(desired);
+      if (!mounted) return;
+      autostart = updated;
+      autostartSuccess = updated.enabled
+        ? `已开启开机自启动（${updated.platform}，无需管理员权限）`
+        : `已关闭开机自启动（${updated.platform}）`;
+    } catch (err) {
+      if (!mounted) return;
+      input.checked = autostart?.enabled ?? false;
+      autostartError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (mounted) {
+        autostartBusy = false;
+      }
+    }
+  }
 
   async function loadContextMenuStatus() {
     contextMenuLoading = true;
@@ -513,6 +569,46 @@
                 bind:value={draft.general.notify_after_secs}
               />
             </label>
+
+            <div class="context-menu-card">
+              <div class="context-menu-header">
+                <span class="field-label">开机自启动</span>
+                {#if autostartLoading}
+                  <span class="muted small-text">检查中...</span>
+                {:else if autostart && !autostart.supported}
+                  <span class="muted small-text">当前平台不支持</span>
+                {:else if autostart?.platform}
+                  <span class="muted small-text">{autostart.platform}</span>
+                {/if}
+              </div>
+              <label class="toggle-field">
+                <input
+                  type="checkbox"
+                  checked={autostart?.enabled ?? false}
+                  disabled={autostartLoading || autostartBusy || !autostart?.supported}
+                  onchange={(e) => void handleToggleAutostart(e)}
+                />
+                <span>开机时自动启动 zysecmd（无需管理员权限）</span>
+              </label>
+              <div class="muted small-text">
+                开启「常驻系统托盘」时，开机自启动会静默驻留托盘
+              </div>
+              {#if autostart?.supported && autostart.location}
+                <div class="context-menu-path muted mono" title={autostart.location}>
+                  注册位置：{autostart.location}
+                </div>
+              {/if}
+              {#if autostart?.supported && autostart.exePath}
+                <div class="context-menu-path muted mono" title={autostart.exePath}>
+                  程序路径：{autostart.exePath}
+                </div>
+              {/if}
+              {#if autostartError}
+                <div class="inline-error">{autostartError}</div>
+              {:else if autostartSuccess}
+                <div class="inline-success">{autostartSuccess}</div>
+              {/if}
+            </div>
 
             <div class="context-menu-card">
               <div class="context-menu-header">
