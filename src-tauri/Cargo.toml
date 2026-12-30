@@ -1,0 +1,40 @@
+[package]
+name = "zysecmd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Lightweight multi-window Warp-inspired Windows terminal"
+
+[lib]
+name = "zysecmd_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "zysecmd"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "=2.6.3"
+
+[dependencies]
+tauri = "=2.11.6"
+tauri-plugin-window-state = "=2.4.1"
+tauri-plugin-notification = "=2.4.0"
+tauri-plugin-single-instance = "=2.4.5"
+portable-pty = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+nucleo-matcher = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+directories = "5"
+notify = "6"
+regex = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+parking_lot = "0.12"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+open = "5"
