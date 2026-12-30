@@ -66,6 +66,13 @@
   const AUTOSAVE_DEBOUNCE_MS = 2000;
   const MAX_LAYOUT_DEPTH = 32;
 
+  const OVERLAY_TOGGLE_ACTIONS = new Set([
+    'command_palette',
+    'history_search',
+    'dir_jump',
+    'favorites',
+  ]);
+
   const HANDLED_ACTIONS = new Set([
     'new_tab',
     'new_window',
@@ -382,6 +389,8 @@
 
   function hydrateSingleTab(sTab: SerializedTab, missingProfiles: Set<string>): TabState {
     const tab = hydrateTab(sTab, () => makeId('node'));
+    const firstLeaf = findLeaf(tab.root, tab.activePaneId);
+    const originalFirstLeafProfile = firstLeaf?.profile ?? null;
     const defaultProfile = getDefaultProfile();
     for (const leaf of listLeaves(tab.root)) {
       const exists = profiles.some((p) => p.name === leaf.profile);
@@ -391,11 +400,10 @@
       }
       registerLeafPane(leaf.id, leaf.profile, leaf.cwd);
     }
-    const firstLeaf = findLeaf(tab.root, tab.activePaneId);
     if (
       tab.title.trim().length > 0 &&
       firstLeaf &&
-      tab.title !== firstLeaf.profile &&
+      tab.title !== originalFirstLeafProfile &&
       tab.title !== cwdBasename(firstLeaf.cwd)
     ) {
       customTitles.add(tab.id);
@@ -1216,23 +1224,23 @@
     const action = resolveAction(e, {}, true);
     if (!action || !HANDLED_ACTIONS.has(action)) return;
 
+    const anyOverlayOpen =
+      commandPaletteOpen || launchConfigsOpen || historyOpen || dirJumpOpen || favoritesOpen;
+    if (anyOverlayOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (OVERLAY_TOGGLE_ACTIONS.has(action)) {
+        dispatchAction(action);
+      }
+      return;
+    }
+
     if (isUiEditable(e.target)) {
-      if (
-        (action === 'find' && searchOpen) ||
-        ((action === 'command_palette' ||
-          action === 'history_search' ||
-          action === 'dir_jump' ||
-          action === 'favorites') &&
-          (commandPaletteOpen || launchConfigsOpen || historyOpen || dirJumpOpen || favoritesOpen))
-      ) {
+      if (action === 'find' && searchOpen) {
         e.preventDefault();
         e.stopPropagation();
-        if (action === 'find') {
-          searchInputEl?.focus();
-          searchInputEl?.select();
-        } else {
-          dispatchAction(action);
-        }
+        searchInputEl?.focus();
+        searchInputEl?.select();
       }
       return;
     }
@@ -1318,15 +1326,18 @@
               await layoutSave(LAST_SESSION_KEY, json);
               lastSavedLayoutJson = json;
             } catch (err) {
-              console.warn('failed to save session on close:', err);
+              console.error('failed to save session on close:', err);
             }
           }
           allowClose = true;
+          unlistenClose?.();
+          unlistenClose = null;
           try {
             await currentWin.close();
           } catch (err) {
             allowClose = false;
             closingInProgress = false;
+            console.error('failed to close main window:', err);
             errorMessage = err instanceof Error ? err.message : String(err);
           }
         })
@@ -1337,7 +1348,9 @@
             unlistenClose = unlisten;
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error('failed to register onCloseRequested handler:', err);
+        });
     }
 
     void currentWin

@@ -172,7 +172,7 @@
   }
 
   async function handleDelete(name: string) {
-    if (busyName !== null) return;
+    if (busyName !== null || name === LAST_SESSION_KEY) return;
     busyName = name;
     errorMsg = null;
     statusMsg = null;
@@ -296,7 +296,7 @@
               selectedIndex = idx;
             }}
             onkeydown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.target === e.currentTarget && e.key === 'Enter') {
                 void handleOpenNewWindow(item.name);
               }
             }}
