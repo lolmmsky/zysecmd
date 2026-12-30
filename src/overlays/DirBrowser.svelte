@@ -5,7 +5,9 @@
   interface Props {
     initialPath: string;
     isWsl?: boolean;
-    onSelectDir: (path: string) => Promise<boolean> | boolean;
+    onSelectDir: (
+      path: string,
+    ) => Promise<{ ok: true } | { ok: false; reason: string }> | { ok: true } | { ok: false; reason: string };
     onClose: () => void;
   }
 
@@ -67,7 +69,10 @@
     const seq = ++requestSeq;
     loading = true;
     errorMsg = null;
+    await loadDirWithSeq(targetPath, seq);
+  }
 
+  async function loadDirWithSeq(targetPath: string | null, seq: number) {
     try {
       const next = await fsListDir(targetPath, showHidden);
       if (seq !== requestSeq || !mounted) return;
@@ -93,14 +98,17 @@
       errorMsg = '目录路径不能为空';
       return;
     }
+    const seq = ++requestSeq;
+    loading = true;
     errorMsg = null;
     try {
       const resolved = await fsResolveDir(raw, listing?.currentPath ?? null);
-      if (!mounted) return;
-      await loadDir(resolved);
+      if (seq !== requestSeq || !mounted) return;
+      await loadDirWithSeq(resolved, seq);
     } catch (err) {
-      if (!mounted) return;
+      if (seq !== requestSeq || !mounted) return;
       errorMsg = err instanceof Error ? err.message : String(err);
+      loading = false;
     }
   }
 
@@ -110,8 +118,9 @@
     selecting = true;
     errorMsg = null;
     try {
-      const ok = await onSelectDir(path);
-      if (!ok && mounted) {
+      const result = await onSelectDir(path);
+      if (!result.ok && mounted) {
+        errorMsg = result.reason;
         selecting = false;
       }
     } catch (err) {
@@ -169,7 +178,7 @@
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       moveSelection(-1);
-    } else if (e.key === 'Enter' && (active === filterInputEl || listEl?.contains(active))) {
+    } else if (e.key === 'Enter' && (active === filterInputEl || active === listEl)) {
       const entry = filteredEntries[selectedIndex];
       if (entry) {
         e.preventDefault();

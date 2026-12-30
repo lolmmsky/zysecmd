@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { splitPathSegments } from './pathUtils';
+import { splitPathSegments, windowsPathToWsl } from './pathUtils';
 
 describe('splitPathSegments', () => {
   it('splits standard Windows paths', () => {
@@ -66,9 +66,25 @@ describe('splitPathSegments', () => {
     ]);
   });
 
-  it('returns empty array for empty, whitespace, or unrooted placeholders', () => {
+  it('returns empty array for empty, whitespace, UNC, or unrooted placeholders', () => {
     expect(splitPathSegments('')).toEqual([]);
     expect(splitPathSegments('   ')).toEqual([]);
     expect(splitPathSegments('~')).toEqual([]);
+    expect(splitPathSegments('\\\\server\\share')).toEqual([]);
+    expect(splitPathSegments('//server/share')).toEqual([]);
+    expect(splitPathSegments('\\/server/share')).toEqual([]);
+    expect(splitPathSegments('/\\server/share')).toEqual([]);
+    expect(splitPathSegments('\\??\\C:\\Windows')).toEqual([]);
+  });
+});
+
+describe('windowsPathToWsl', () => {
+  it('converts Windows drive paths to /mnt/<drive> paths and leaves non-drive paths as null', () => {
+    expect(windowsPathToWsl('L:\\aisoft\\rustcmd')).toBe('/mnt/l/aisoft/rustcmd');
+    expect(windowsPathToWsl('D:/My Projects/中文/')).toBe('/mnt/d/My Projects/中文');
+    expect(windowsPathToWsl('C:\\')).toBe('/mnt/c');
+    expect(windowsPathToWsl('E:')).toBe('/mnt/e');
+    expect(windowsPathToWsl('/home/user/proj')).toBeNull();
+    expect(windowsPathToWsl('\\\\server\\share')).toBeNull();
   });
 });

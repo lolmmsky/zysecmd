@@ -27,6 +27,7 @@
   } from './ipc';
   import { resolveAction } from './keymap';
   import PaneView from './layout/PaneView.svelte';
+  import { windowsPathToWsl } from './layout/pathUtils';
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
   import type CommandPaletteType from './overlays/CommandPalette.svelte';
@@ -899,16 +900,29 @@
     pane.sendInput(cdCommand);
   }
 
-  async function navigateActivePaneToDir(targetPath: string): Promise<boolean> {
+  async function navigateActivePaneToDirDetailed(
+    targetPath: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const leaf = activeLeaf;
     const tab = activeTab;
-    if (!leaf || !tab) return false;
-    const pane = paneMap.get(leaf.id);
+    if (!leaf || !tab) {
+      return { ok: false, reason: '当前没有活动窗格' };
+    }
+    const tabId = tab.id;
+    const leafId = leaf.id;
+    const profile = leaf.profile;
+    const leafCwd = leaf.cwd;
+    const pane = paneMap.get(leafId);
     const ptyId = pane?.getPaneId();
     if (!pane || !ptyId) {
-      showTransientStatus('当前窗格已退出');
-      return false;
+      return { ok: false, reason: '当前窗格已退出' };
     }
+
+    const isStillCurrent = () =>
+      activeTabId === tabId &&
+      activeLeaf?.id === leafId &&
+      paneMap.get(leafId) === pane &&
+      pane.getPaneId() === ptyId;
 
     let running = false;
     try {
@@ -916,40 +930,51 @@
     } catch {
       running = false;
     }
+    if (!isStillCurrent()) {
+      return { ok: false, reason: '当前窗格已切换或关闭' };
+    }
     if (running) {
-      showTransientStatus('当前窗格正在运行命令，请等待结束或先按 Ctrl+C');
-      return false;
+      return { ok: false, reason: '当前窗格正在运行命令，请等待结束或先按 Ctrl+C' };
     }
 
     let resolvedPath: string;
-    if (isWslProfile(leaf.profile)) {
-      resolvedPath = targetPath.trim();
-      if (!resolvedPath) {
-        showTransientStatus('目录路径为空');
-        return false;
+    if (isWslProfile(profile)) {
+      const trimmed = targetPath.trim();
+      if (!trimmed) {
+        return { ok: false, reason: '目录路径为空' };
       }
+      resolvedPath = windowsPathToWsl(trimmed) ?? trimmed;
     } else {
       try {
-        resolvedPath = await fsResolveDir(targetPath, leaf.cwd || null);
+        resolvedPath = await fsResolveDir(targetPath, leafCwd || null);
       } catch (err) {
-        showTransientStatus(err instanceof Error ? err.message : String(err));
-        return false;
+        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      }
+      if (!isStillCurrent()) {
+        return { ok: false, reason: '当前窗格已切换或关闭' };
       }
     }
 
-    const cdResult = buildCdCommand(resolvedPath, resolveProfileShellKind(leaf.profile));
+    const cdResult = buildCdCommand(resolvedPath, resolveProfileShellKind(profile));
     if (!cdResult.ok) {
-      showTransientStatus(cdResult.reason);
-      return false;
+      return cdResult;
     }
 
     const sent = pane.sendInput(cdResult.command);
     if (!sent) {
-      showTransientStatus('当前窗格已退出');
-      return false;
+      return { ok: false, reason: '当前窗格已退出' };
     }
 
-    focusLeaf(leaf.id);
+    focusLeaf(leafId);
+    return { ok: true };
+  }
+
+  async function navigateActivePaneToDir(targetPath: string): Promise<boolean> {
+    const result = await navigateActivePaneToDirDetailed(targetPath);
+    if (!result.ok) {
+      showTransientStatus(result.reason);
+      return false;
+    }
     return true;
   }
 
@@ -2070,9 +2095,9 @@
       initialPath={activeLeaf.cwd}
       isWsl={isWslProfile(activeLeaf.profile)}
       onSelectDir={async (path) => {
-        const ok = await navigateActivePaneToDir(path);
-        if (ok) closeOverlays(true);
-        return ok;
+        const result = await navigateActivePaneToDirDetailed(path);
+        if (result.ok) closeOverlays(true);
+        return result;
       }}
       onClose={() => closeOverlays(true)}
     />

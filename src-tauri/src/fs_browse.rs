@@ -63,6 +63,8 @@ pub fn validate_safe_local_path(raw: &str) -> AppResult<&str> {
         || trimmed.starts_with("//")
         || trimmed.starts_with("\\/")
         || trimmed.starts_with("/\\")
+        || trimmed.starts_with(r"\??\")
+        || trimmed == r"\??"
     {
         return Err(AppError::InvalidInput(
             "不支持网络路径 (UNC) 或设备路径".to_string(),
@@ -90,18 +92,44 @@ fn default_home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
+fn validate_home_dir(home_dir: Option<&Path>) -> AppResult<PathBuf> {
+    let home = home_dir.ok_or_else(|| AppError::NotFound("无法解析主目录 (~)".to_string()))?;
+    let home_str = home
+        .to_str()
+        .ok_or_else(|| AppError::InvalidInput("主目录路径包含无效编码".to_string()))?;
+    let safe = validate_safe_local_path(home_str)?;
+    if safe == "~" || safe.starts_with("~/") || safe.starts_with("~\\") {
+        return Err(AppError::InvalidInput("主目录路径不能为 ~".to_string()));
+    }
+    if safe.len() == 2 && has_windows_drive_prefix(safe) {
+        let letter = safe.as_bytes()[0].to_ascii_uppercase() as char;
+        return Ok(PathBuf::from(format!("{letter}:\\")));
+    }
+    Ok(PathBuf::from(safe))
+}
+
+fn is_safe_link_target(target: &Path) -> bool {
+    let Some(target_str) = target.to_str() else {
+        return false;
+    };
+    let check_str = match target_str.strip_prefix(r"\\?\") {
+        Some(rest) if has_windows_drive_prefix(rest) => rest,
+        Some(_) => return false,
+        None => target_str,
+    };
+    validate_safe_local_path(check_str).is_ok()
+}
+
 fn normalize_bare_drive_or_tilde(input: &str, home_dir: Option<&Path>) -> AppResult<Option<PathBuf>> {
     if input == "~" {
-        return home_dir
-            .map(|h| Some(h.to_path_buf()))
-            .ok_or_else(|| AppError::NotFound("无法解析主目录 (~)".to_string()));
+        return validate_home_dir(home_dir).map(Some);
     }
 
     if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix("~\\")) {
-        let home = home_dir.ok_or_else(|| AppError::NotFound("无法解析主目录 (~)".to_string()))?;
+        let home = validate_home_dir(home_dir)?;
         let trimmed_rest = rest.trim_start_matches(['/', '\\']);
         if trimmed_rest.is_empty() {
-            return Ok(Some(home.to_path_buf()));
+            return Ok(Some(home));
         }
         return Ok(Some(home.join(trimmed_rest)));
     }
@@ -225,8 +253,8 @@ pub fn resolve_existing_dir_with_home(
                 let safe_base = validate_safe_local_path(raw_base)?;
                 normalize_bare_drive_or_tilde(safe_base, home_dir)?
                     .unwrap_or_else(|| PathBuf::from(safe_base))
-            } else if let Some(home) = home_dir {
-                home.to_path_buf()
+            } else if home_dir.is_some() {
+                validate_home_dir(home_dir)?
             } else {
                 return Err(AppError::InvalidInput("无法解析相对目录路径".to_string()));
             };
@@ -275,13 +303,16 @@ pub(crate) fn list_directory_with_options(
     max_entries: usize,
 ) -> AppResult<DirListing> {
     let drives = list_drives();
-    let home_display = home_dir.map(|p| format_display_path(&normalize_lexical(p)));
+    let home_display = home_dir
+        .and_then(|p| validate_home_dir(Some(p)).ok())
+        .map(|p| format_display_path(&normalize_lexical(&p)));
 
     let target_raw = match path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => p.to_string(),
         None => {
-            if let Some(ref home) = home_display {
-                home.clone()
+            if home_dir.is_some() {
+                // Validate explicitly so an unsafe home_dir errors rather than silently falling back.
+                format_display_path(&normalize_lexical(&validate_home_dir(home_dir)?))
             } else if let Some(first_drive) = drives.first() {
                 first_drive.path.clone()
             } else if cfg!(windows) {
@@ -312,8 +343,14 @@ pub(crate) fn list_directory_with_options(
         } else if file_type.is_file() {
             false
         } else {
-            // Follow symlinks and Windows junctions only when file_type is neither regular file nor dir.
-            fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false)
+            // Validate symlink/junction target before metadata() to avoid outbound UNC probes.
+            match fs::read_link(&entry_path) {
+                Ok(target) => {
+                    is_safe_link_target(&target)
+                        && fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false)
+                }
+                Err(_) => false,
+            }
         };
         if !is_dir {
             continue;
@@ -333,12 +370,7 @@ pub(crate) fn list_directory_with_options(
         });
     }
 
-    entries.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.name.clone()));
 
     let truncated = entries.len() > max_entries;
     if truncated {
@@ -400,6 +432,8 @@ mod tests {
             r"/\server\share",
             r"\\?\C:\Windows",
             r"\\.\pipe\zyse",
+            r"\??\C:\Windows",
+            r"\??",
             r"C:\dir:stream",
             r"C:\dir::$DATA",
             "foo:bar",
@@ -567,5 +601,61 @@ mod tests {
         let first = &drives[0].path;
         let listing = list_directory_with_options(Some(first), false, None, 5).unwrap();
         assert_eq!(listing.parent_path, None);
+    }
+
+    #[test]
+    fn unsafe_home_dir_is_rejected_and_hidden_from_listing() {
+        let root = TempDir::new("zysecmd-fs-unsafe-home");
+        let unsafe_homes = [
+            Path::new(r"\\evil\share"),
+            Path::new(r"\\.\pipe\zyse"),
+            Path::new(r"\\?\C:\Windows"),
+            Path::new(r"\??\C:\Windows"),
+            Path::new("~"),
+        ];
+
+        for home in unsafe_homes {
+            assert!(
+                resolve_existing_dir_with_home("~", None, Some(home)).is_err(),
+                "expected ~ to fail for unsafe home {home:?}"
+            );
+            assert!(
+                resolve_existing_dir_with_home("~/sub", None, Some(home)).is_err(),
+                "expected ~/sub to fail for unsafe home {home:?}"
+            );
+            assert!(
+                resolve_existing_dir_with_home("sub", None, Some(home)).is_err(),
+                "expected relative fallback to fail for unsafe home {home:?}"
+            );
+            assert!(
+                list_directory_with_options(None, false, Some(home), MAX_ENTRIES).is_err(),
+                "expected default listing fallback to fail for unsafe home {home:?}"
+            );
+            assert!(
+                list_directory_with_options(Some("  "), false, Some(home), MAX_ENTRIES).is_err(),
+                "expected blank listing fallback to fail for unsafe home {home:?}"
+            );
+
+            let explicit = list_directory_with_options(
+                root.path.to_str(),
+                false,
+                Some(home),
+                MAX_ENTRIES,
+            )
+            .unwrap();
+            assert_eq!(explicit.home_dir, None);
+        }
+    }
+
+    #[test]
+    fn is_safe_link_target_rejects_unc_and_device_paths_and_allows_local_verbatim() {
+        assert!(!is_safe_link_target(Path::new(r"\\evil\share\dir")));
+        assert!(!is_safe_link_target(Path::new(r"\\?\UNC\evil\share\dir")));
+        assert!(!is_safe_link_target(Path::new(r"\\.\pipe\zyse")));
+        assert!(!is_safe_link_target(Path::new(r"\??\C:\Windows")));
+        assert!(!is_safe_link_target(Path::new(r"\\?\C:\bad:ads")));
+        assert!(is_safe_link_target(Path::new(r"\\?\C:\Users\demo")));
+        assert!(is_safe_link_target(Path::new(r"C:\Users\demo")));
+        assert!(is_safe_link_target(Path::new(r"..\sibling")));
     }
 }

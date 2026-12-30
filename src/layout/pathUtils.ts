@@ -12,6 +12,17 @@ export function splitPathSegments(cwd: string): PathSegment[] {
     return [];
   }
 
+  if (
+    trimmed.startsWith('\\\\') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('\\/') ||
+    trimmed.startsWith('/\\') ||
+    trimmed.startsWith('\\??\\') ||
+    trimmed === '\\??'
+  ) {
+    return [];
+  }
+
   const winMatch = WINDOWS_DRIVE_RE.exec(trimmed);
   if (winMatch) {
     const driveRoot = `${winMatch[1]}\\`;
@@ -40,4 +51,15 @@ export function splitPathSegments(cwd: string): PathSegment[] {
   }
 
   return [];
+}
+
+export function windowsPathToWsl(path: string): string | null {
+  const trimmed = path.trim();
+  const match = WINDOWS_DRIVE_RE.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const driveLetter = match[1][0].toLowerCase();
+  const rest = (match[2] ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  return rest.length > 0 ? `/mnt/${driveLetter}/${rest}` : `/mnt/${driveLetter}`;
 }
