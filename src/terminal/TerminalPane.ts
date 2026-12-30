@@ -988,6 +988,7 @@ export class TerminalPane {
         const badgeDecoration = this.term.registerDecoration({
           marker: visual.marker,
           anchor: 'right',
+          x: 1,
           width: 1,
           layer: 'top',
         });
@@ -1015,6 +1016,7 @@ export class TerminalPane {
   }
 
   private applyBlockBadgeStyle(el: HTMLElement, visual: BlockVisual): void {
+    el.style.left = 'auto';
     el.style.pointerEvents = 'none';
     el.style.overflow = 'visible';
     if (!visual.badge) {
@@ -1027,7 +1029,7 @@ export class TerminalPane {
       el.textContent = '';
       pill = document.createElement('span');
       pill.style.position = 'absolute';
-      pill.style.right = '6px';
+      pill.style.right = '0';
       pill.style.top = '50%';
       pill.style.transform = 'translateY(-50%)';
       pill.style.whiteSpace = 'nowrap';
