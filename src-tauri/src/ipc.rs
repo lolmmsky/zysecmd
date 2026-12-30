@@ -417,6 +417,27 @@ pub async fn context_menu_set(enabled: bool) -> AppResult<crate::context_menu::C
         .map_err(|e| AppError::Config(format!("failed to update context menu: {e}")))?
 }
 
+#[tauri::command]
+pub async fn fs_list_dir(
+    path: Option<String>,
+    show_hidden: bool,
+) -> AppResult<crate::fs_browse::DirListing> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::fs_browse::list_directory(path.as_deref(), show_hidden)
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to list dir: {e}"))))?
+}
+
+#[tauri::command]
+pub async fn fs_resolve_dir(path: String, base_cwd: Option<String>) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::fs_browse::resolve_existing_dir(&path, base_cwd.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to resolve dir: {e}"))))?
+}
+
 pub fn create_app_window(
     app: &AppHandle,
     layout_name: Option<String>,

@@ -160,6 +160,26 @@ export interface ContextMenuStatus {
   exePath: string;
 }
 
+export interface DriveEntry {
+  path: string;
+  label: string;
+}
+
+export interface DirEntryInfo {
+  name: string;
+  path: string;
+  isHidden: boolean;
+}
+
+export interface DirListing {
+  currentPath: string;
+  parentPath: string | null;
+  drives: DriveEntry[];
+  homeDir: string | null;
+  entries: DirEntryInfo[];
+  truncated: boolean;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -331,6 +351,20 @@ export async function contextMenuStatus(): Promise<ContextMenuStatus> {
 
 export async function contextMenuSet(enabled: boolean): Promise<ContextMenuStatus> {
   return invoke<ContextMenuStatus>('context_menu_set', { enabled });
+}
+
+export async function fsListDir(
+  path: string | null = null,
+  showHidden = false,
+): Promise<DirListing> {
+  return invoke<DirListing>('fs_list_dir', { path, showHidden });
+}
+
+export async function fsResolveDir(
+  path: string,
+  baseCwd: string | null = null,
+): Promise<string> {
+  return invoke<string>('fs_resolve_dir', { path, baseCwd });
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {

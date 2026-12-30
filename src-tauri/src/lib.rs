@@ -1,6 +1,7 @@
 pub mod config;
 pub mod context_menu;
 pub mod error;
+pub mod fs_browse;
 pub mod ipc;
 pub mod pty;
 pub mod shell;
@@ -389,6 +390,8 @@ pub fn run() {
             ipc::app_quit_now,
             ipc::context_menu_status,
             ipc::context_menu_set,
+            ipc::fs_list_dir,
+            ipc::fs_resolve_dir,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");

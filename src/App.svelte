@@ -9,6 +9,7 @@
   import {
     appBootstrap,
     appQuitNow,
+    fsResolveDir,
     historyRecordBestEffort,
     layoutSave,
     onConfigChanged,
@@ -29,9 +30,10 @@
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
   import type CommandPaletteType from './overlays/CommandPalette.svelte';
+  import type DirBrowserType from './overlays/DirBrowser.svelte';
   import type DirJumpType from './overlays/DirJump.svelte';
   import type FavoritesType from './overlays/Favorites.svelte';
-  import { resolveCdShell, type CdShellKind } from './overlays/format';
+  import { buildCdCommand, resolveCdShell, type CdShellKind } from './overlays/format';
   import type HistorySearchType from './overlays/HistorySearch.svelte';
   import type LaunchConfigsType from './overlays/LaunchConfigs.svelte';
   import { parseParams, prepareFavoriteCommand } from './overlays/template';
@@ -153,6 +155,7 @@
     | 'launchConfigs'
     | 'history'
     | 'dirJump'
+    | 'dirBrowser'
     | 'favorites'
     | 'settings';
 
@@ -160,6 +163,7 @@
   let LaunchConfigsComp = $state.raw<typeof LaunchConfigsType | null>(null);
   let HistorySearchComp = $state.raw<typeof HistorySearchType | null>(null);
   let DirJumpComp = $state.raw<typeof DirJumpType | null>(null);
+  let DirBrowserComp = $state.raw<typeof DirBrowserType | null>(null);
   let FavoritesComp = $state.raw<typeof FavoritesType | null>(null);
   let SettingsComp = $state.raw<typeof SettingsType | null>(null);
 
@@ -168,6 +172,7 @@
   let launchConfigsRef = $state<ReturnType<typeof LaunchConfigsType> | undefined>();
   let historyOpen = $state(false);
   let dirJumpOpen = $state(false);
+  let dirBrowserOpen = $state(false);
   let favoritesOpen = $state(false);
   let favoritesRef = $state<ReturnType<typeof FavoritesType> | undefined>();
   let settingsOpen = $state(false);
@@ -259,6 +264,14 @@
 
   function isCmdProfile(profileName: string): boolean {
     return resolveProfileShellKind(profileName) === 'cmd';
+  }
+
+  function isWslProfile(profileName: string): boolean {
+    const profile = profiles.find((p) => p.name === profileName);
+    const cmdBase =
+      profile?.command.trim().split(/[\\/]/).pop()?.toLowerCase() ?? '';
+    const nameLower = profileName.trim().toLowerCase();
+    return cmdBase === 'wsl' || cmdBase === 'wsl.exe' || nameLower.startsWith('wsl:');
   }
 
   function cwdBasename(cwd: string): string {
@@ -673,6 +686,7 @@
     launchConfigsOpen = false;
     historyOpen = false;
     dirJumpOpen = false;
+    dirBrowserOpen = false;
     favoritesOpen = false;
     settingsOpen = false;
     if (refocus && activeTab) {
@@ -705,6 +719,11 @@
             DirJumpComp = (await import('./overlays/DirJump.svelte')).default;
           }
           break;
+        case 'dirBrowser':
+          if (!DirBrowserComp) {
+            DirBrowserComp = (await import('./overlays/DirBrowser.svelte')).default;
+          }
+          break;
         case 'favorites':
           if (!FavoritesComp) {
             FavoritesComp = (await import('./overlays/Favorites.svelte')).default;
@@ -734,6 +753,7 @@
     launchConfigsOpen = kind === 'launchConfigs';
     historyOpen = kind === 'history';
     dirJumpOpen = kind === 'dirJump';
+    dirBrowserOpen = kind === 'dirBrowser';
     favoritesOpen = kind === 'favorites';
     if (kind === 'settings' && settingsTab) {
       settingsInitialTab = settingsTab;
@@ -767,6 +787,14 @@
       return;
     }
     void openOverlayLazy('dirJump');
+  }
+
+  function toggleDirBrowser() {
+    if (dirBrowserOpen || loadingOverlay === 'dirBrowser') {
+      closeOverlays(true);
+      return;
+    }
+    void openOverlayLazy('dirBrowser');
   }
 
   function toggleFavorites() {
@@ -869,6 +897,60 @@
     closeOverlays(true);
     if (!pane) return;
     pane.sendInput(cdCommand);
+  }
+
+  async function navigateActivePaneToDir(targetPath: string): Promise<boolean> {
+    const leaf = activeLeaf;
+    const tab = activeTab;
+    if (!leaf || !tab) return false;
+    const pane = paneMap.get(leaf.id);
+    const ptyId = pane?.getPaneId();
+    if (!pane || !ptyId) {
+      showTransientStatus('当前窗格已退出');
+      return false;
+    }
+
+    let running = false;
+    try {
+      running = await ptyHasChildProcess(ptyId);
+    } catch {
+      running = false;
+    }
+    if (running) {
+      showTransientStatus('当前窗格正在运行命令，请等待结束或先按 Ctrl+C');
+      return false;
+    }
+
+    let resolvedPath: string;
+    if (isWslProfile(leaf.profile)) {
+      resolvedPath = targetPath.trim();
+      if (!resolvedPath) {
+        showTransientStatus('目录路径为空');
+        return false;
+      }
+    } else {
+      try {
+        resolvedPath = await fsResolveDir(targetPath, leaf.cwd || null);
+      } catch (err) {
+        showTransientStatus(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    }
+
+    const cdResult = buildCdCommand(resolvedPath, resolveProfileShellKind(leaf.profile));
+    if (!cdResult.ok) {
+      showTransientStatus(cdResult.reason);
+      return false;
+    }
+
+    const sent = pane.sendInput(cdResult.command);
+    if (!sent) {
+      showTransientStatus('当前窗格已退出');
+      return false;
+    }
+
+    focusLeaf(leaf.id);
+    return true;
   }
 
   function runSearch(direction: 'next' | 'prev', incremental = false) {
@@ -1412,7 +1494,10 @@
       return;
     }
 
-    if ((commandPaletteOpen || historyOpen || dirJumpOpen || loadingOverlay !== null) && e.key === 'Escape') {
+    if (
+      (commandPaletteOpen || historyOpen || dirJumpOpen || dirBrowserOpen || loadingOverlay !== null) &&
+      e.key === 'Escape'
+    ) {
       e.preventDefault();
       e.stopPropagation();
       closeOverlays(true);
@@ -1432,6 +1517,7 @@
       launchConfigsOpen ||
       historyOpen ||
       dirJumpOpen ||
+      dirBrowserOpen ||
       favoritesOpen ||
       settingsOpen;
 
@@ -1936,6 +2022,9 @@
       profile={activeLeaf.profile}
       visible={showStatusBar}
       zoomed={activeTab?.zoomedPaneId !== null && activeTab?.zoomedPaneId !== undefined}
+      onNavigateDir={navigateActivePaneToDir}
+      onOpenBrowser={() => toggleDirBrowser()}
+      onEditDone={() => activeTab && focusLeaf(activeTab.activePaneId)}
     />
   {/if}
 
@@ -1973,6 +2062,19 @@
       shellKind={resolveProfileShellKind(activeLeaf.profile)}
       onClose={() => closeOverlays(true)}
       onSelect={handleDirSelect}
+    />
+  {/if}
+
+  {#if dirBrowserOpen && activeLeaf && DirBrowserComp}
+    <DirBrowserComp
+      initialPath={activeLeaf.cwd}
+      isWsl={isWslProfile(activeLeaf.profile)}
+      onSelectDir={async (path) => {
+        const ok = await navigateActivePaneToDir(path);
+        if (ok) closeOverlays(true);
+        return ok;
+      }}
+      onClose={() => closeOverlays(true)}
     />
   {/if}
 

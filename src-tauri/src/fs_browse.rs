@@ -1,0 +1,571 @@
+use crate::error::{AppError, AppResult};
+use serde::Serialize;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+pub const MAX_ENTRIES: usize = 2000;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveEntry {
+    pub path: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub path: String,
+    pub is_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirListing {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub drives: Vec<DriveEntry>,
+    pub home_dir: Option<String>,
+    pub entries: Vec<DirEntryInfo>,
+    pub truncated: bool,
+}
+
+/// Strips Windows verbatim prefixes (`\\?\UNC\` and `\\?\`) for clean display paths.
+pub fn strip_verbatim_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path)
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validates that a user-supplied path stays local and free of control chars,
+/// UNC/device prefixes (preventing outbound SMB NTLM auth), NTFS ADS colons,
+/// and Windows drive-relative paths like `C:sub`.
+pub fn validate_safe_local_path(raw: &str) -> AppResult<&str> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AppError::InvalidInput("路径包含非法控制字符".to_string()));
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("目录路径不能为空".to_string()));
+    }
+
+    if trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\/")
+        || trimmed.starts_with("/\\")
+    {
+        return Err(AppError::InvalidInput(
+            "不支持网络路径 (UNC) 或设备路径".to_string(),
+        ));
+    }
+
+    let has_drive = has_windows_drive_prefix(trimmed);
+    let colon_check = if has_drive { &trimmed[2..] } else { trimmed };
+    if colon_check.contains(':') {
+        return Err(AppError::InvalidInput(
+            "路径中不允许包含冒号 (NTFS 数据流或非法字符)".to_string(),
+        ));
+    }
+
+    if has_drive && trimmed.len() > 2 && !matches!(trimmed.as_bytes()[2], b'\\' | b'/') {
+        return Err(AppError::InvalidInput(
+            "不支持盘符相对路径，请使用例如 D:\\path".to_string(),
+        ));
+    }
+
+    Ok(trimmed)
+}
+
+fn default_home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
+fn normalize_bare_drive_or_tilde(input: &str, home_dir: Option<&Path>) -> AppResult<Option<PathBuf>> {
+    if input == "~" {
+        return home_dir
+            .map(|h| Some(h.to_path_buf()))
+            .ok_or_else(|| AppError::NotFound("无法解析主目录 (~)".to_string()));
+    }
+
+    if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix("~\\")) {
+        let home = home_dir.ok_or_else(|| AppError::NotFound("无法解析主目录 (~)".to_string()))?;
+        let trimmed_rest = rest.trim_start_matches(['/', '\\']);
+        if trimmed_rest.is_empty() {
+            return Ok(Some(home.to_path_buf()));
+        }
+        return Ok(Some(home.join(trimmed_rest)));
+    }
+
+    if input.len() == 2 && has_windows_drive_prefix(input) {
+        let letter = (input.as_bytes()[0]).to_ascii_uppercase() as char;
+        return Ok(Some(PathBuf::from(format!("{letter}:\\"))));
+    }
+
+    Ok(None)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                has_root = true;
+                out.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn format_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let s = strip_verbatim_prefix(&raw);
+    #[cfg(windows)]
+    if has_windows_drive_prefix(s) {
+        // Uppercase the ASCII drive letter so display paths align with GetLogicalDrives().
+        let mut chars = s.chars();
+        if let Some(first) = chars.next() {
+            let mut out = String::with_capacity(s.len());
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            return out;
+        }
+    }
+    s.to_string()
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalDrives() -> u32;
+}
+
+/// Lists present logical drives on Windows via `GetLogicalDrives()` without
+/// probing unmounted removable media. Returns `/` on non-Windows platforms.
+pub fn list_drives() -> Vec<DriveEntry> {
+    #[cfg(windows)]
+    {
+        let mask = unsafe { GetLogicalDrives() };
+        let mut drives = Vec::new();
+        for i in 0u32..26 {
+            if (mask & (1u32 << i)) != 0 {
+                let letter = (b'A' + i as u8) as char;
+                drives.push(DriveEntry {
+                    path: format!("{letter}:\\"),
+                    label: format!("{letter}:"),
+                });
+            }
+        }
+        drives
+    }
+
+    #[cfg(not(windows))]
+    {
+        vec![DriveEntry {
+            path: "/".to_string(),
+            label: "/".to_string(),
+        }]
+    }
+}
+
+pub fn resolve_existing_dir(raw: &str, base_cwd: Option<&str>) -> AppResult<String> {
+    let home = default_home_dir();
+    resolve_existing_dir_with_home(raw, base_cwd, home.as_deref())
+}
+
+pub fn resolve_existing_dir_with_home(
+    raw: &str,
+    base_cwd: Option<&str>,
+    home_dir: Option<&Path>,
+) -> AppResult<String> {
+    let safe = validate_safe_local_path(raw)?;
+
+    let candidate = if let Some(expanded) = normalize_bare_drive_or_tilde(safe, home_dir)? {
+        expanded
+    } else {
+        let p = Path::new(safe);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let base = if let Some(raw_base) = base_cwd.filter(|b| !b.trim().is_empty()) {
+                let safe_base = validate_safe_local_path(raw_base)?;
+                normalize_bare_drive_or_tilde(safe_base, home_dir)?
+                    .unwrap_or_else(|| PathBuf::from(safe_base))
+            } else if let Some(home) = home_dir {
+                home.to_path_buf()
+            } else {
+                return Err(AppError::InvalidInput("无法解析相对目录路径".to_string()));
+            };
+            base.join(p)
+        }
+    };
+
+    let normalized = normalize_lexical(&candidate);
+    let display = format_display_path(&normalized);
+
+    match fs::metadata(&normalized) {
+        Ok(meta) if meta.is_dir() => Ok(display),
+        Ok(_) => Err(AppError::InvalidInput(format!("不是有效目录: {display}"))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(AppError::NotFound(format!("目录不存在: {display}")))
+        }
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
+fn is_entry_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.is_some_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+pub fn list_directory(path: Option<&str>, show_hidden: bool) -> AppResult<DirListing> {
+    let home = default_home_dir();
+    list_directory_with_options(path, show_hidden, home.as_deref(), MAX_ENTRIES)
+}
+
+pub(crate) fn list_directory_with_options(
+    path: Option<&str>,
+    show_hidden: bool,
+    home_dir: Option<&Path>,
+    max_entries: usize,
+) -> AppResult<DirListing> {
+    let drives = list_drives();
+    let home_display = home_dir.map(|p| format_display_path(&normalize_lexical(p)));
+
+    let target_raw = match path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p.to_string(),
+        None => {
+            if let Some(ref home) = home_display {
+                home.clone()
+            } else if let Some(first_drive) = drives.first() {
+                first_drive.path.clone()
+            } else if cfg!(windows) {
+                "C:\\".to_string()
+            } else {
+                "/".to_string()
+            }
+        }
+    };
+
+    let current_path = resolve_existing_dir_with_home(&target_raw, None, home_dir)?;
+    let current_buf = PathBuf::from(&current_path);
+    let parent_path = current_buf.parent().map(format_display_path);
+
+    let read_dir = fs::read_dir(&current_buf).map_err(AppError::Io)?;
+    let mut entries = Vec::new();
+
+    for item in read_dir {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let is_dir = if file_type.is_dir() {
+            true
+        } else if file_type.is_file() {
+            false
+        } else {
+            // Follow symlinks and Windows junctions only when file_type is neither regular file nor dir.
+            fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false)
+        };
+        if !is_dir {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata().ok();
+        let is_hidden = is_entry_hidden(&name, meta.as_ref());
+        if !show_hidden && is_hidden {
+            continue;
+        }
+
+        entries.push(DirEntryInfo {
+            name,
+            path: format_display_path(&entry_path),
+            is_hidden,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let truncated = entries.len() > max_entries;
+    if truncated {
+        entries.truncate(max_entries);
+    }
+
+    Ok(DirListing {
+        current_path,
+        parent_path,
+        drives,
+        home_dir: home_display,
+        entries,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_extended_and_unc_prefixes() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Users\demo"), r"C:\Users\demo");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\dir"),
+            r"server\share\dir"
+        );
+        assert_eq!(strip_verbatim_prefix(r"C:\Users\demo"), r"C:\Users\demo");
+        assert_eq!(strip_verbatim_prefix("/home/demo"), "/home/demo");
+    }
+
+    #[test]
+    fn validate_safe_local_path_rejects_unsafe_inputs() {
+        let rejected = [
+            "",
+            "   ",
+            r"\\server\share",
+            "//server/share",
+            r"\/server\share",
+            r"/\server\share",
+            r"\\?\C:\Windows",
+            r"\\.\pipe\zyse",
+            r"C:\dir:stream",
+            r"C:\dir::$DATA",
+            "foo:bar",
+            "C:sub",
+            "C:\\dir\x03",
+            "C:\\dir\x1b",
+            "C:\\dir\n",
+            "C:\\dir\r",
+            "C:\\dir\0",
+            "C:\\dir\x7f",
+        ];
+
+        for input in rejected {
+            assert!(
+                validate_safe_local_path(input).is_err(),
+                "expected input to be rejected: {input:?}"
+            );
+        }
+
+        assert_eq!(validate_safe_local_path("  D:  ").unwrap(), "D:");
+        assert_eq!(validate_safe_local_path("~").unwrap(), "~");
+        assert_eq!(validate_safe_local_path("~/sub").unwrap(), "~/sub");
+        assert_eq!(validate_safe_local_path(r"~\sub").unwrap(), r"~\sub");
+        assert_eq!(validate_safe_local_path("..").unwrap(), "..");
+        assert_eq!(validate_safe_local_path("src").unwrap(), "src");
+        assert_eq!(
+            validate_safe_local_path(r"L:\aisoft\rustcmd").unwrap(),
+            r"L:\aisoft\rustcmd"
+        );
+    }
+
+    #[test]
+    fn resolve_existing_dir_handles_home_relative_drive_and_errors() {
+        let root = TempDir::new("zysecmd-fs-resolve");
+        let home = root.path.join("home");
+        let sub = home.join("sub");
+        let child = sub.join("child");
+        let file = sub.join("note.txt");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(&file, "hello").unwrap();
+
+        let resolved_home = resolve_existing_dir_with_home("~", None, Some(&home)).unwrap();
+        assert_eq!(PathBuf::from(&resolved_home), home);
+
+        let resolved_tilde_fwd =
+            resolve_existing_dir_with_home("~/sub", None, Some(&home)).unwrap();
+        assert_eq!(PathBuf::from(&resolved_tilde_fwd), sub);
+
+        let resolved_tilde_back =
+            resolve_existing_dir_with_home(r"~\sub\child", None, Some(&home)).unwrap();
+        assert_eq!(PathBuf::from(&resolved_tilde_back), child);
+
+        let resolved_rel = resolve_existing_dir_with_home(
+            "child",
+            Some(sub.to_str().unwrap()),
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(&resolved_rel), child);
+
+        let resolved_parent = resolve_existing_dir_with_home(
+            "..",
+            Some(child.to_str().unwrap()),
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(&resolved_parent), sub);
+
+        let resolved_dot_parent = resolve_existing_dir_with_home(
+            r".\sub\child\..",
+            Some(home.to_str().unwrap()),
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(&resolved_dot_parent), sub);
+
+        // Must reject nonexistent dir and regular files.
+        assert!(resolve_existing_dir_with_home(
+            "does-not-exist",
+            Some(sub.to_str().unwrap()),
+            Some(&home),
+        )
+        .is_err());
+        assert!(resolve_existing_dir_with_home(
+            file.to_str().unwrap(),
+            None,
+            Some(&home),
+        )
+        .is_err());
+
+        // Must reject unsafe base_cwd when resolving a relative path.
+        assert!(
+            resolve_existing_dir_with_home("..", Some(r"\\evil\share"), Some(&home)).is_err()
+        );
+
+        #[cfg(windows)]
+        {
+            let drive = root
+                .path
+                .to_str()
+                .and_then(|s| s.get(0..2))
+                .expect("drive prefix");
+            let expected = format!("{drive}\\").to_ascii_uppercase();
+            let resolved_drive =
+                resolve_existing_dir_with_home(&drive.to_ascii_lowercase(), None, Some(&home))
+                    .unwrap();
+            assert_eq!(resolved_drive, expected);
+            assert!(!resolved_drive.starts_with(r"\\?\"));
+        }
+    }
+
+    #[test]
+    fn list_directory_filters_sorts_truncates_and_sets_parent() {
+        let root = TempDir::new("zysecmd-fs-list");
+        let base = root.path.join("workspace");
+        fs::create_dir_all(base.join("zeta")).unwrap();
+        fs::create_dir_all(base.join("Alpha")).unwrap();
+        fs::create_dir_all(base.join("beta")).unwrap();
+        fs::create_dir_all(base.join(".hidden_dir")).unwrap();
+        fs::write(base.join("file.txt"), "not a dir").unwrap();
+
+        let hidden_off =
+            list_directory_with_options(base.to_str(), false, Some(&root.path), MAX_ENTRIES)
+                .unwrap();
+        let names_off: Vec<&str> = hidden_off.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names_off, vec!["Alpha", "beta", "zeta"]);
+        assert!(!hidden_off.truncated);
+        assert_eq!(
+            hidden_off.parent_path.as_deref().map(Path::new),
+            Some(root.path.as_path())
+        );
+
+        let hidden_on =
+            list_directory_with_options(base.to_str(), true, Some(&root.path), MAX_ENTRIES)
+                .unwrap();
+        let names_on: Vec<&str> = hidden_on.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names_on, vec![".hidden_dir", "Alpha", "beta", "zeta"]);
+        assert!(hidden_on.entries[0].is_hidden);
+        assert!(!hidden_on.entries[1].is_hidden);
+
+        let capped =
+            list_directory_with_options(base.to_str(), false, Some(&root.path), 2).unwrap();
+        let capped_names: Vec<&str> = capped.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(capped_names, vec!["Alpha", "beta"]);
+        assert!(capped.truncated);
+
+        // Falls back to home_dir when path is None or empty.
+        let fallback =
+            list_directory_with_options(Some("  "), false, Some(&base), MAX_ENTRIES).unwrap();
+        assert_eq!(Path::new(&fallback.current_path), base.as_path());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_drives_returns_valid_drive_entries_and_root_has_no_parent() {
+        let drives = list_drives();
+        assert!(!drives.is_empty(), "expected at least one logical drive");
+        for drive in &drives {
+            assert_eq!(drive.label.len(), 2);
+            assert!(drive.label.as_bytes()[0].is_ascii_uppercase());
+            assert!(drive.label.ends_with(':'));
+            assert_eq!(drive.path, format!("{}\\", drive.label));
+        }
+
+        let first = &drives[0].path;
+        let listing = list_directory_with_options(Some(first), false, None, 5).unwrap();
+        assert_eq!(listing.parent_path, None);
+    }
+}
