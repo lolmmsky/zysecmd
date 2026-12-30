@@ -2,7 +2,10 @@ use crate::error::{AppError, AppResult};
 use crate::pty::manager::{PtyManager, SpawnResult};
 use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEvent};
 use crate::shell::{ShellKind, ShellProfile};
-use crate::store::{now_unix_ms, DirHit, DirStore, HistoryHit, HistoryStore, PrivacyFilter};
+use crate::store::{
+    now_unix_ms, DirHit, DirStore, Favorite, FavoritesStore, HistoryHit, HistoryStore,
+    PrivacyFilter,
+};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -25,6 +28,7 @@ pub struct AppState {
     pub window_bootstrap: Mutex<HashMap<String, WindowBootstrap>>,
     pub history_store: HistoryStore,
     pub dir_store: DirStore,
+    pub favorites_store: FavoritesStore,
     pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
 }
 
@@ -187,6 +191,21 @@ pub fn dirs_search(
     limit: usize,
 ) -> AppResult<Vec<DirHit>> {
     state.dir_store.search(&query, limit)
+}
+
+#[tauri::command]
+pub fn favorites_list(state: State<'_, AppState>) -> AppResult<Vec<Favorite>> {
+    state.favorites_store.list()
+}
+
+#[tauri::command]
+pub fn favorites_upsert(state: State<'_, AppState>, item: Favorite) -> AppResult<Favorite> {
+    state.favorites_store.upsert(item)
+}
+
+#[tauri::command]
+pub fn favorites_delete(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.favorites_store.delete(id)
 }
 
 pub fn create_app_window(

@@ -56,6 +56,16 @@ export interface DirHit {
   score: number;
 }
 
+export interface Favorite {
+  id: number | null;
+  name: string;
+  template: string;
+  description: string | null;
+  tags: string | null;
+  shell: string | null;
+  sortOrder: number;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -157,6 +167,18 @@ export async function dirsSearch(params: {
     query: params.query,
     limit: params.limit,
   });
+}
+
+export async function favoritesList(): Promise<Favorite[]> {
+  return invoke<Favorite[]>('favorites_list');
+}
+
+export async function favoritesUpsert(item: Favorite): Promise<Favorite> {
+  return invoke<Favorite>('favorites_upsert', { item });
+}
+
+export async function favoritesDelete(id: number): Promise<void> {
+  return invoke<void>('favorites_delete', { id });
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {

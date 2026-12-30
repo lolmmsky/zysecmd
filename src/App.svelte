@@ -18,6 +18,7 @@
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
   import DirJump from './overlays/DirJump.svelte';
+  import Favorites from './overlays/Favorites.svelte';
   import { resolveCdShell, type CdShellKind } from './overlays/format';
   import HistorySearch from './overlays/HistorySearch.svelte';
   import {
@@ -74,6 +75,7 @@
     'find',
     'history_search',
     'dir_jump',
+    'favorites',
   ]);
 
   let profiles = $state<ShellProfile[]>([]);
@@ -92,6 +94,8 @@
 
   let historyOpen = $state(false);
   let dirJumpOpen = $state(false);
+  let favoritesOpen = $state(false);
+  let favoritesRef = $state<ReturnType<typeof Favorites> | undefined>();
 
   let pendingClose = $state<PendingClose | null>(null);
 
@@ -382,6 +386,7 @@
   function closeOverlays(refocus = true) {
     historyOpen = false;
     dirJumpOpen = false;
+    favoritesOpen = false;
     if (refocus && activeTab) {
       focusLeaf(activeTab.activePaneId);
     }
@@ -394,6 +399,7 @@
     }
     closeSearch(false);
     dirJumpOpen = false;
+    favoritesOpen = false;
     historyOpen = true;
   }
 
@@ -404,10 +410,37 @@
     }
     closeSearch(false);
     historyOpen = false;
+    favoritesOpen = false;
     dirJumpOpen = true;
   }
 
+  function toggleFavorites() {
+    if (favoritesOpen) {
+      closeOverlays(true);
+      return;
+    }
+    closeSearch(false);
+    historyOpen = false;
+    dirJumpOpen = false;
+    favoritesOpen = true;
+  }
+
   function handleHistorySelect(command: string, execute: boolean) {
+    const pane = getActivePane();
+    closeOverlays(true);
+    if (!pane) return;
+    const text = execute ? `${command}\r` : command;
+    const sent = pane.sendInput(text);
+    if (sent && execute && pane.isCmd()) {
+      void historyRecordBestEffort({
+        command,
+        cwd: pane.getCwd(),
+        shell: pane.getProfileName(),
+      }).catch(() => {});
+    }
+  }
+
+  function handleFavoriteSelect(command: string, execute: boolean) {
     const pane = getActivePane();
     closeOverlays(true);
     if (!pane) return;
@@ -860,6 +893,10 @@
       toggleDirJump();
       return true;
     }
+    if (action === 'favorites') {
+      toggleFavorites();
+      return true;
+    }
     return false;
   }
 
@@ -882,6 +919,15 @@
       return;
     }
 
+    if (favoritesOpen && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!favoritesRef?.handleEscape()) {
+        closeOverlays(true);
+      }
+      return;
+    }
+
     if ((historyOpen || dirJumpOpen) && e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -895,7 +941,8 @@
     if (isUiEditable(e.target)) {
       if (
         (action === 'find' && searchOpen) ||
-        ((action === 'history_search' || action === 'dir_jump') && (historyOpen || dirJumpOpen))
+        ((action === 'history_search' || action === 'dir_jump' || action === 'favorites') &&
+          (historyOpen || dirJumpOpen || favoritesOpen))
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -1140,6 +1187,16 @@
       shellKind={resolveProfileShellKind(activeLeaf.profile)}
       onClose={() => closeOverlays(true)}
       onSelect={handleDirSelect}
+    />
+  {/if}
+
+  {#if favoritesOpen && activeLeaf}
+    <Favorites
+      bind:this={favoritesRef}
+      activeProfile={activeLeaf.profile}
+      shellNames={profiles.map((p) => p.name)}
+      onClose={() => closeOverlays(true)}
+      onSelect={handleFavoriteSelect}
     />
   {/if}
 

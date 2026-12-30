@@ -7,7 +7,7 @@ pub mod store;
 use crate::ipc::{AppState, WindowBootstrap};
 use crate::pty::manager::PtyManager;
 use crate::shell::{detect_profiles, materialize_scripts};
-use crate::store::{now_unix_ms, Db, DirStore, HistoryStore, PrivacyFilter};
+use crate::store::{now_unix_ms, Db, DirStore, FavoritesStore, HistoryStore, PrivacyFilter};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,7 +28,8 @@ pub fn run() {
         .expect("failed to materialize shell integration scripts");
     let db = Db::open(&data_dir.join("data.db")).expect("failed to open sqlite database");
     let history_store = HistoryStore::new(db.clone());
-    let dir_store = DirStore::new(db);
+    let dir_store = DirStore::new(db.clone());
+    let favorites_store = FavoritesStore::new(db);
     let privacy_filter = PrivacyFilter::default_filter();
     if let Err(err) = history_store.prune(180, now_unix_ms()) {
         tracing::warn!("failed to prune command_runs: {err}");
@@ -41,6 +42,7 @@ pub fn run() {
         window_bootstrap: Mutex::new(HashMap::<String, WindowBootstrap>::new()),
         history_store,
         dir_store,
+        favorites_store,
         privacy_filter: Arc::new(RwLock::new(privacy_filter)),
     };
 
@@ -73,6 +75,9 @@ pub fn run() {
             ipc::history_delete,
             ipc::history_clear,
             ipc::dirs_search,
+            ipc::favorites_list,
+            ipc::favorites_upsert,
+            ipc::favorites_delete,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");
