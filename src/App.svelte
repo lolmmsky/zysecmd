@@ -1,5 +1,10 @@
 <script lang="ts">
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import {
+    isPermissionGranted,
+    requestPermission,
+    sendNotification,
+  } from '@tauri-apps/plugin-notification';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import {
     historyRecordBestEffort,
@@ -29,7 +34,8 @@
     type SplitDir,
     type TabState,
   } from './layout/tree';
-  import { TerminalPane } from './terminal/TerminalPane';
+  import { formatDuration, shouldNotify } from './terminal/blocks';
+  import { TerminalPane, type CommandFinishedInfo } from './terminal/TerminalPane';
 
   type PendingClose =
     | { kind: 'pane'; tabId: string; leafId: string }
@@ -61,6 +67,8 @@
     'tab_7',
     'tab_8',
     'tab_9',
+    'prev_block',
+    'next_block',
     'copy_or_copy_block',
     'paste',
     'find',
@@ -72,8 +80,10 @@
   let tabs = $state<TabState[]>([]);
   let activeTabId = $state('');
   let showStatusBar = $state(true);
+  let notifyAfterSecs = $state(10);
   let warning = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
+  let statusMessage = $state<string | null>(null);
 
   let searchOpen = $state(false);
   let searchQuery = $state('');
@@ -91,6 +101,8 @@
   const closingPanes = new Set<string>();
 
   let nextIdCounter = 0;
+  let windowFocused = true;
+  let statusTimer: ReturnType<typeof setTimeout> | null = null;
 
   let activeTab = $derived(tabs.find((t) => t.id === activeTabId) ?? null);
   let activeLeaf = $derived(
@@ -163,6 +175,58 @@
     }
   }
 
+  function showTransientStatus(message: string) {
+    if (statusTimer !== null) {
+      clearTimeout(statusTimer);
+    }
+    statusMessage = message;
+    statusTimer = setTimeout(() => {
+      statusMessage = null;
+      statusTimer = null;
+    }, 2000);
+  }
+
+  async function sendLongCommandNotification(tabTitle: string, info: CommandFinishedInfo) {
+    try {
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        const permission = await requestPermission();
+        granted = permission === 'granted';
+      }
+      if (!granted) return;
+
+      const status =
+        info.exitCode === null
+          ? '已完成'
+          : info.exitCode === 0
+            ? '已成功'
+            : `失败 (退出码 ${info.exitCode})`;
+      const duration = formatDuration(info.durationMs);
+      const label = info.command?.trim() || tabTitle;
+      const body = duration ? `${label} · ${status} · ${duration}` : `${label} · ${status}`;
+      sendNotification({
+        title: 'zysecmd 命令完成',
+        body,
+      });
+    } catch {
+      // Never let notification plugin errors disrupt active terminals.
+    }
+  }
+
+  function handleCommandFinished(leafId: string, info: CommandFinishedInfo) {
+    const tabIdx = tabs.findIndex((t) => findLeaf(t.root, leafId) !== null);
+    if (tabIdx < 0) return;
+    const tab = tabs[tabIdx];
+    const isActiveTab = tab.id === activeTabId;
+    if (!shouldNotify(info.durationMs, notifyAfterSecs, isActiveTab, windowFocused)) {
+      return;
+    }
+    if (!isActiveTab && !tab.badge) {
+      tabs[tabIdx] = { ...tab, badge: true };
+    }
+    void sendLongCommandNotification(tab.title, info);
+  }
+
   function createLeaf(profile: string, cwd = ''): LeafNode {
     const leafId = makeId('leaf');
     const pane = new TerminalPane({
@@ -175,6 +239,9 @@
       },
       onCwd: (nextCwd) => {
         handleLeafCwd(leafId, nextCwd);
+      },
+      onCommandFinished: (info) => {
+        handleCommandFinished(leafId, info);
       },
       onExit: () => {
         if (activeTab?.activePaneId === leafId) {
@@ -731,10 +798,29 @@
       }
       return true;
     }
+    if (action === 'prev_block') {
+      getActivePane()?.jumpPrevBlock();
+      return true;
+    }
+    if (action === 'next_block') {
+      getActivePane()?.jumpNextBlock();
+      return true;
+    }
     if (action === 'copy_or_copy_block') {
       const pane = getActivePane();
-      if (pane?.hasSelection()) {
+      if (!pane) return true;
+      if (pane.hasSelection()) {
         void navigator.clipboard.writeText(pane.getSelection()).catch(() => {});
+        return true;
+      }
+      const output = pane.getLastBlockOutput();
+      if (output !== null && output.length > 0) {
+        void navigator.clipboard
+          .writeText(output)
+          .then(() => showTransientStatus('已复制上一条命令输出'))
+          .catch(() => {});
+      } else {
+        showTransientStatus('暂无可复制的命令输出');
       }
       return true;
     }
@@ -820,6 +906,39 @@
   onMount(() => {
     window.addEventListener('keydown', onKeyDown, true);
     let cancelled = false;
+    let unlistenFocus: (() => void) | null = null;
+
+    const onWinFocus = () => {
+      windowFocused = true;
+    };
+    const onWinBlur = () => {
+      windowFocused = false;
+    };
+    window.addEventListener('focus', onWinFocus);
+    window.addEventListener('blur', onWinBlur);
+
+    const currentWin = getCurrentWindow();
+    void currentWin
+      .isFocused()
+      .then((focused) => {
+        if (!cancelled) {
+          windowFocused = focused;
+        }
+      })
+      .catch(() => {});
+
+    void currentWin
+      .onFocusChanged(({ payload }) => {
+        windowFocused = payload;
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenFocus = unlisten;
+        }
+      })
+      .catch(() => {});
 
     void (async () => {
       try {
@@ -841,10 +960,18 @@
     return () => {
       cancelled = true;
       window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('focus', onWinFocus);
+      window.removeEventListener('blur', onWinBlur);
+      unlistenFocus?.();
+      unlistenFocus = null;
     };
   });
 
   onDestroy(() => {
+    if (statusTimer !== null) {
+      clearTimeout(statusTimer);
+      statusTimer = null;
+    }
     for (const pane of paneMap.values()) {
       pane.dispose();
     }
@@ -969,6 +1096,12 @@
         >
           ×
         </button>
+      </div>
+    {/if}
+
+    {#if statusMessage}
+      <div class="status-toast" role="status" aria-live="polite">
+        {statusMessage}
       </div>
     {/if}
   </section>
@@ -1152,6 +1285,21 @@
   .search-btn:hover {
     background-color: rgba(148, 163, 184, 0.16);
     color: var(--fg);
+  }
+
+  .status-toast {
+    position: absolute;
+    right: 12px;
+    bottom: 10px;
+    z-index: 25;
+    padding: 5px 10px;
+    border: 1px solid rgba(45, 212, 191, 0.35);
+    border-radius: 5px;
+    background-color: rgba(15, 23, 42, 0.94);
+    color: var(--fg);
+    font-size: 12px;
+    pointer-events: none;
+    box-shadow: 0 6px 18px rgba(2, 6, 23, 0.55);
   }
 
   .modal-backdrop {
