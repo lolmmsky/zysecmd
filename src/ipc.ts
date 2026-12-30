@@ -89,6 +89,7 @@ export interface GeneralConfig {
   notify_after_secs: number;
   show_status_bar: boolean;
   minimize_to_tray: boolean;
+  global_hotkey: string;
 }
 
 export interface AppearanceConfig {

@@ -4,6 +4,7 @@ pub mod context_menu;
 pub mod error;
 pub mod fs_browse;
 pub mod git_info;
+pub mod hotkey;
 pub mod ipc;
 pub mod pty;
 pub mod shell;
@@ -195,6 +196,7 @@ pub fn run() {
         app_exiting: Arc::new(AtomicBool::new(false)),
         initial_start_hidden: AtomicBool::new(start_hidden),
     };
+    let initial_hotkey = initial_cfg.general.global_hotkey.clone();
     let watcher_manager = Arc::clone(&app_state.config_manager);
     let watcher_handles = app_state.handles();
 
@@ -250,6 +252,7 @@ pub fn run() {
         .manage(app_state)
         .setup(move |app| {
             watcher_manager.start_watcher(app.handle().clone(), watcher_handles);
+            hotkey::init_on_main_thread(app.handle(), &initial_hotkey);
             if let Some(main_win) = app.get_webview_window("main") {
                 if start_hidden {
                     if let Err(err) = main_win.hide() {
@@ -434,6 +437,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            hotkey::shutdown_on_main_thread();
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.pty_manager.kill_all();
             }

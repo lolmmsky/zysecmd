@@ -567,6 +567,37 @@
               <span>关闭主窗口时常驻系统托盘（秒开）</span>
             </label>
 
+            <div class="context-menu-card">
+              <div class="context-menu-header">
+                <span class="field-label">全局呼出快捷键（Quake 模式）</span>
+                <span class="muted small-text">留空表示关闭</span>
+              </div>
+              <input
+                type="text"
+                class="control mono"
+                bind:value={draft.general.global_hotkey}
+                placeholder="例如 Alt+Space、Ctrl+Alt+Space、Ctrl+Shift+Space"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <div class="preset-row">
+                {#each ['', 'Alt+Space', 'Ctrl+Alt+Space', 'Ctrl+Shift+Space', 'Alt+`'] as preset (preset || 'off')}
+                  <button
+                    type="button"
+                    class={['btn', 'btn-compact', draft.general.global_hotkey === preset ? 'btn-primary' : 'btn-secondary']}
+                    onclick={() => {
+                      draft.general.global_hotkey = preset;
+                    }}
+                  >
+                    {preset || '关闭'}
+                  </button>
+                {/each}
+              </div>
+              <div class="muted small-text">
+                在任意应用中按下即可唤出或隐藏 zysecmd 到系统托盘（保存并应用后立即生效）
+              </div>
+            </div>
+
             <label class="field">
               <span class="field-label">后台命令通知阈值（秒，0 表示关闭通知）</span>
               <input
@@ -1356,6 +1387,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+
+  .preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .small-text {

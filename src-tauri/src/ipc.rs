@@ -351,11 +351,30 @@ pub fn config_update(
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> AppResult<AppConfig> {
+    let mut candidate = config;
+    if candidate.profiles.is_empty() {
+        candidate.profiles = state.config_manager.get().profiles;
+    }
+    let _ = crate::config::validate_config(&candidate)?;
+    let prev_hotkey = state.config_manager.get().general.global_hotkey;
+    let hotkey_changed = prev_hotkey.trim() != candidate.general.global_hotkey.trim();
+    if hotkey_changed {
+        crate::hotkey::update_hotkey(&app, &candidate.general.global_hotkey)?;
+    }
+
     let handles = state.handles();
-    state.config_manager.update_with(config, |saved, filter| {
+    match state.config_manager.update_with(candidate, |saved, filter| {
         apply_config_to_handles(saved, filter, &handles);
         emit_config_changed(&app, saved);
-    })
+    }) {
+        Ok(saved) => Ok(saved),
+        Err(err) => {
+            if hotkey_changed {
+                let _ = crate::hotkey::update_hotkey(&app, &prev_hotkey);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -458,6 +477,27 @@ pub fn show_and_focus_main(app: &AppHandle, suppress_default_tab: bool) -> AppRe
         tracing::debug!("failed to emit app://window-shown to main: {err}");
     }
     Ok(true)
+}
+
+pub fn toggle_main_window(app: &AppHandle) -> AppResult<()> {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return create_app_window(app, None, None, None);
+    };
+    let visible = main_win.is_visible().unwrap_or(false);
+    let minimized = main_win.is_minimized().unwrap_or(false);
+    let focused = main_win.is_focused().unwrap_or(false);
+    if visible && !minimized && focused {
+        main_win
+            .hide()
+            .map_err(|e| AppError::Tauri(e.to_string()))?;
+        if let Err(err) = app.emit_to("main", "app://window-hidden", ()) {
+            tracing::debug!("failed to emit app://window-hidden to main: {err}");
+        }
+        Ok(())
+    } else {
+        let _ = show_and_focus_main(app, false)?;
+        Ok(())
+    }
 }
 
 #[tauri::command]

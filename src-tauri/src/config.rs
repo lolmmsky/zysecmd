@@ -48,6 +48,8 @@ pub struct GeneralConfig {
     pub notify_after_secs: u64,
     pub show_status_bar: bool,
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub global_hotkey: String,
 }
 
 impl Default for GeneralConfig {
@@ -59,6 +61,7 @@ impl Default for GeneralConfig {
             notify_after_secs: 10,
             show_status_bar: true,
             minimize_to_tray: true,
+            global_hotkey: String::new(),
         }
     }
 }
@@ -313,6 +316,7 @@ pub fn validate_config(cfg: &AppConfig) -> AppResult<PrivacyFilter> {
     }
 
     validate_custom_themes(&cfg.custom_themes)?;
+    let _ = crate::hotkey::parse_hotkey(&cfg.general.global_hotkey)?;
 
     Ok(filter)
 }
@@ -555,20 +559,31 @@ impl ConfigManager {
                         }
                     };
 
-                    let changed = {
+                    let (changed, hk_update) = {
                         let mut guard = current.write();
                         if next_cfg.profiles.is_empty() && !guard.profiles.is_empty() {
                             next_cfg.profiles = guard.profiles.clone();
                         }
                         if *guard == next_cfg {
-                            false
+                            (false, None)
                         } else {
+                            let prev_hk = guard.general.global_hotkey.clone();
                             *guard = next_cfg.clone();
-                            true
+                            let update = if prev_hk.trim() != next_cfg.general.global_hotkey.trim() {
+                                Some(next_cfg.general.global_hotkey.clone())
+                            } else {
+                                None
+                            };
+                            (true, update)
                         }
                     };
 
                     if changed {
+                        if let Some(combo) = hk_update {
+                            if let Err(err) = crate::hotkey::update_hotkey(&app, &combo) {
+                                tracing::warn!("hot-reload global_hotkey failed: {err}");
+                            }
+                        }
                         apply_config_to_handles(&next_cfg, filter, &state);
                         emit_config_changed(&app, &next_cfg);
                     }
@@ -728,6 +743,7 @@ mod tests {
         assert_eq!(cfg.general.notify_after_secs, 10);
         assert!(cfg.general.show_status_bar);
         assert!(cfg.general.minimize_to_tray);
+        assert_eq!(cfg.general.global_hotkey, "");
         assert_eq!(cfg.appearance.theme, "zyse-dark");
         assert_eq!(cfg.appearance.font_size, 14.0);
         assert_eq!(cfg.appearance.line_height, 1.2);
@@ -962,6 +978,10 @@ mod tests {
             .unwrap()
             .selection_background = Some("rgba(300, 0, 0, 0.5)".to_string());
         assert!(validate_config(&bad_sel).is_err());
+
+        let mut bad_hk = edge_ok;
+        bad_hk.general.global_hotkey = "Space".to_string();
+        assert!(validate_config(&bad_hk).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
