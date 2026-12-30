@@ -249,6 +249,17 @@ export interface SshOverview {
   configPath: string | null;
 }
 
+export type BackupImportMode = 'merge' | 'replace';
+
+export interface BackupImportReport {
+  configApplied: boolean;
+  favoritesCount: number;
+  dirFavoritesCount: number;
+  layoutsCount: number;
+  sshHostsCount: number;
+  hotkeyWarning: string | null;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -508,6 +519,17 @@ export async function ptySpawnSsh(
 
 export function onSshHostsChanged(handler: (items: SshHost[]) => void): Promise<UnlistenFn> {
   return listen<SshHost[]>('ssh-hosts://changed', (e) => handler(e.payload));
+}
+
+export async function backupExport(): Promise<string> {
+  return invoke<string>('backup_export');
+}
+
+export async function backupImport(
+  json: string,
+  mode: BackupImportMode,
+): Promise<BackupImportReport> {
+  return invoke<BackupImportReport>('backup_import', { json, mode });
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {

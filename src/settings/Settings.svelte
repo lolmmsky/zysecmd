@@ -3,7 +3,10 @@
   import {
     autostartSet,
     autostartStatus,
+    backupExport,
+    backupImport,
     clinkStatus,
+    configGet,
     configOpenFile,
     configUpdate,
     contextMenuSet,
@@ -11,6 +14,7 @@
     historyClear,
     type AppConfig,
     type AutostartStatus,
+    type BackupImportMode,
     type ContextMenuStatus,
     type CursorStyle,
     type RestoreSessionMode,
@@ -103,6 +107,13 @@
 
   let newBindCombo = $state('');
   let newBindAction = $state('');
+  let backupMode = $state<BackupImportMode>('merge');
+  let backupBusy = $state(false);
+  let backupError = $state<string | null>(null);
+  let backupSuccess = $state<string | null>(null);
+  let backupFileInputEl = $state<HTMLInputElement | undefined>();
+  let pendingReplaceJson = $state<string | null>(null);
+  let pendingReplaceFileName = $state('');
   let modalEl = $state<HTMLDivElement | undefined>();
 
   let allProfiles = $derived.by(() => {
@@ -154,6 +165,11 @@
   const overrideEntries = $derived(Object.entries(draft.keybindings));
 
   export function handleEscape(): boolean {
+    if (pendingReplaceJson !== null) {
+      pendingReplaceJson = null;
+      pendingReplaceFileName = '';
+      return true;
+    }
     if (confirmClearHistory) {
       confirmClearHistory = false;
       return true;
@@ -463,6 +479,95 @@
       await configOpenFile();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024;
+
+  function formatBackupDateStamp(): string {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}${m}${d}`;
+  }
+
+  async function handleExportBackup() {
+    backupError = null;
+    backupSuccess = null;
+    backupBusy = true;
+    try {
+      const json = await backupExport();
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `zysecmd-backup-${formatBackupDateStamp()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      backupSuccess = `已导出备份文件：${a.download}`;
+    } catch (err) {
+      backupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function executeBackupImport(json: string, mode: BackupImportMode) {
+    backupError = null;
+    backupSuccess = null;
+    backupBusy = true;
+    try {
+      const report = await backupImport(json, mode);
+      const refreshed = await configGet();
+      if (mounted) {
+        draft = cloneConfig(refreshed);
+        ignorePatternsText = refreshed.history.ignore_patterns.join('\n');
+        pendingReplaceJson = null;
+        pendingReplaceFileName = '';
+        const modeLabel = mode === 'replace' ? '覆盖导入' : '合并导入';
+        const baseMsg = `已${modeLabel}：收藏命令 ${report.favoritesCount}、收藏目录 ${report.dirFavoritesCount}、启动配置 ${report.layoutsCount}、SSH 主机 ${report.sshHostsCount}`;
+        backupSuccess = report.hotkeyWarning ? `${baseMsg}（${report.hotkeyWarning}）` : baseMsg;
+      }
+      onSaved?.(refreshed);
+    } catch (err) {
+      if (mounted) {
+        backupError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (mounted) {
+        backupBusy = false;
+      }
+    }
+  }
+
+  async function handleBackupFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    backupError = null;
+    backupSuccess = null;
+    pendingReplaceJson = null;
+    pendingReplaceFileName = '';
+    if (file.size > MAX_BACKUP_FILE_BYTES) {
+      backupError = '备份文件过大（最大支持 5 MB）';
+      input.value = '';
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (backupMode === 'replace') {
+        pendingReplaceJson = text;
+        pendingReplaceFileName = file.name;
+      } else {
+        await executeBackupImport(text, 'merge');
+      }
+    } catch (err) {
+      backupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      input.value = '';
     }
   }
 
@@ -936,6 +1041,87 @@
               </button>
             </div>
 
+            <div class="context-menu-card">
+              <div class="context-menu-header">
+                <span class="field-label">配置与数据备份（JSON）</span>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-compact"
+                  disabled={backupBusy}
+                  onclick={() => void handleExportBackup()}
+                >
+                  导出备份 JSON
+                </button>
+              </div>
+              <div class="muted small-text">
+                包含：配置、主题、快捷键、收藏命令、收藏目录、启动布局、SSH 主机元数据。不包含命令历史与 SSH 私钥文件内容；导入时保留本机 Shell 路径。
+              </div>
+              <div class="backup-import-row">
+                <select
+                  class="control compact"
+                  bind:value={backupMode}
+                  disabled={backupBusy}
+                  onchange={() => {
+                    pendingReplaceJson = null;
+                    pendingReplaceFileName = '';
+                  }}
+                >
+                  <option value="merge">合并导入（保留现有项）</option>
+                  <option value="replace">覆盖替换（保留上次会话）</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-compact"
+                  disabled={backupBusy}
+                  onclick={() => backupFileInputEl?.click()}
+                >
+                  选择备份文件导入
+                </button>
+                <input
+                  bind:this={backupFileInputEl}
+                  type="file"
+                  accept=".json"
+                  class="sr-file"
+                  onchange={(e) => void handleBackupFile(e)}
+                />
+              </div>
+              {#if pendingReplaceJson !== null}
+                <div class="danger-zone">
+                  <span class="danger-hint">
+                    将使用「{pendingReplaceFileName}」覆盖当前收藏、布局与 SSH 主机列表（确认继续？）
+                  </span>
+                  <div class="danger-actions">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-compact"
+                      disabled={backupBusy}
+                      onclick={() => {
+                        pendingReplaceJson = null;
+                        pendingReplaceFileName = '';
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-compact"
+                      disabled={backupBusy}
+                      onclick={() =>
+                        pendingReplaceJson !== null &&
+                        void executeBackupImport(pendingReplaceJson, 'replace')}
+                    >
+                      确认覆盖导入
+                    </button>
+                  </div>
+                </div>
+              {/if}
+              {#if backupError}
+                <div class="inline-error">{backupError}</div>
+              {:else if backupSuccess}
+                <div class="inline-success">{backupSuccess}</div>
+              {/if}
+            </div>
+
             <div class="kv-editor">
               <span class="field-label">新增 / 覆盖快捷键绑定</span>
               <div class="kv-add-row">
@@ -1393,6 +1579,13 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  .backup-import-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .small-text {

@@ -7,7 +7,7 @@ use crate::pty::manager::{PtyManager, SpawnResult};
 use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEvent};
 use crate::shell::{ShellKind, ShellProfile};
 use crate::store::{
-    now_unix_ms, DirFavorite, DirFavoritesStore, DirHit, DirStore, Favorite, FavoritesStore,
+    now_unix_ms, Db, DirFavorite, DirFavoritesStore, DirHit, DirStore, Favorite, FavoritesStore,
     HistoryHit, HistoryStore, LayoutSummary, LayoutsStore, PrivacyFilter, SshHost, SshHostsStore,
     LAST_SESSION_KEY,
 };
@@ -55,6 +55,7 @@ pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub profiles: Arc<RwLock<Vec<ShellProfile>>>,
     pub data_dir: PathBuf,
+    pub db: Db,
     pub window_bootstrap: Mutex<HashMap<String, WindowBootstrap>>,
     pub history_store: HistoryStore,
     pub dir_store: DirStore,
@@ -685,6 +686,68 @@ pub fn pty_spawn_ssh(
     }
 
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn backup_export(state: State<'_, AppState>) -> AppResult<String> {
+    let db = state.db.clone();
+    let cfg = state.config_manager.get();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::backup::export_backup(&db, &cfg, now_unix_ms())
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to export backup: {e}"))))?
+}
+
+#[tauri::command]
+pub fn backup_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    json: String,
+    mode: crate::backup::BackupImportMode,
+) -> AppResult<crate::backup::BackupImportReport> {
+    let prev_cfg = state.config_manager.get();
+    let (bundle, mut next_cfg) =
+        crate::backup::prepare_and_validate_backup(&json, prev_cfg.profiles.clone())?;
+
+    let prev_hotkey = prev_cfg.general.global_hotkey.clone();
+    let mut hotkey_changed = prev_hotkey.trim() != next_cfg.general.global_hotkey.trim();
+    let mut hotkey_warning: Option<String> = None;
+    if hotkey_changed {
+        if let Err(err) = crate::hotkey::update_hotkey(&app, &next_cfg.general.global_hotkey) {
+            hotkey_warning = Some(format!("全局快捷键未能应用（保留原设置）：{err}"));
+            next_cfg.general.global_hotkey = prev_hotkey.clone();
+            hotkey_changed = false;
+        }
+    }
+
+    let mut report = match crate::backup::apply_db_import(&state.db, &bundle, mode, now_unix_ms()) {
+        Ok(report) => report,
+        Err(err) => {
+            if hotkey_changed {
+                let _ = crate::hotkey::update_hotkey(&app, &prev_hotkey);
+            }
+            return Err(err);
+        }
+    };
+    report.hotkey_warning = hotkey_warning;
+
+    let handles = state.handles();
+    if let Err(err) = state.config_manager.update_with(next_cfg, |saved, filter| {
+        apply_config_to_handles(saved, filter, &handles);
+        emit_config_changed(&app, saved);
+    }) {
+        if hotkey_changed {
+            let _ = crate::hotkey::update_hotkey(&app, &prev_hotkey);
+        }
+        emit_dir_favorites_changed(&app, &state.dir_favorites_store);
+        emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
+        return Err(err);
+    }
+
+    emit_dir_favorites_changed(&app, &state.dir_favorites_store);
+    emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
+    Ok(report)
 }
 
 pub fn create_app_window(

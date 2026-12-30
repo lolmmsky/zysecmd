@@ -1,4 +1,5 @@
 pub mod autostart;
+pub mod backup;
 pub mod config;
 pub mod context_menu;
 pub mod error;
@@ -141,7 +142,7 @@ pub fn run() {
     let dir_favorites_store = DirFavoritesStore::new(db.clone());
     let favorites_store = FavoritesStore::new(db.clone());
     let ssh_hosts_store = SshHostsStore::new(db.clone());
-    let layouts_store = LayoutsStore::new(db);
+    let layouts_store = LayoutsStore::new(db.clone());
     let config_manager = Arc::new(
         ConfigManager::load_or_create_with(&data_dir, detect_profiles)
             .expect("failed to load or create config.toml"),
@@ -186,6 +187,7 @@ pub fn run() {
         pty_manager: Arc::new(PtyManager::new(scripts)),
         profiles: Arc::new(RwLock::new(initial_cfg.profiles)),
         data_dir,
+        db,
         window_bootstrap: Mutex::new(initial_bootstrap),
         history_store,
         dir_store,
@@ -438,6 +440,8 @@ pub fn run() {
             ipc::ssh_host_upsert,
             ipc::ssh_host_delete,
             ipc::pty_spawn_ssh,
+            ipc::backup_export,
+            ipc::backup_import,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");
