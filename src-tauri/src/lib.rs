@@ -3,6 +3,7 @@ pub mod config;
 pub mod context_menu;
 pub mod error;
 pub mod fs_browse;
+pub mod git_info;
 pub mod ipc;
 pub mod pty;
 pub mod shell;
@@ -424,6 +425,7 @@ pub fn run() {
             ipc::autostart_set,
             ipc::fs_list_dir,
             ipc::fs_resolve_dir,
+            ipc::git_info,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");

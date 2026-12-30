@@ -528,6 +528,13 @@ pub async fn fs_resolve_dir(path: String, base_cwd: Option<String>) -> AppResult
     .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to resolve dir: {e}"))))?
 }
 
+#[tauri::command]
+pub async fn git_info(cwd: String) -> AppResult<Option<crate::git_info::GitInfo>> {
+    tauri::async_runtime::spawn_blocking(move || crate::git_info::inspect_git_info(&cwd))
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to inspect git info: {e}"))))
+}
+
 pub fn create_app_window(
     app: &AppHandle,
     layout_name: Option<String>,

@@ -13,6 +13,14 @@
     onNewTab: (profile?: string) => void;
     onNewWindow: () => void;
     onOpenSettings?: (tab?: 'general' | 'appearance') => void;
+    onReorderTab?: (fromIndex: number, toIndex: number) => void;
+    onDuplicateTabCwd?: (tabId: string) => void;
+    onOpenTabInExplorer?: (tabId: string) => void;
+    onCopyTabCwd?: (tabId: string) => void;
+    onCloseOtherTabs?: (tabId: string) => void;
+    onCloseTabsToRight?: (tabId: string) => void;
+    getTabCwd?: (tabId: string) => string;
+    isTabWsl?: (tabId: string) => boolean;
   }
 
   let {
@@ -26,6 +34,14 @@
     onNewTab,
     onNewWindow,
     onOpenSettings,
+    onReorderTab,
+    onDuplicateTabCwd,
+    onOpenTabInExplorer,
+    onCopyTabCwd,
+    onCloseOtherTabs,
+    onCloseTabsToRight,
+    getTabCwd,
+    isTabWsl,
   }: Props = $props();
 
   let editingTabId = $state<string | null>(null);
@@ -38,6 +54,25 @@
   let controlsEl = $state<HTMLDivElement | undefined>();
   let dropdownTriggerEl = $state<HTMLButtonElement | undefined>();
   let menuEl = $state<HTMLDivElement | undefined>();
+  let tabsScrollEl = $state<HTMLDivElement | undefined>();
+
+  let tabMenuTabId = $state<string | null>(null);
+  let tabMenuLeft = $state(0);
+  let tabMenuTop = $state(34);
+  let tabMenuEl = $state<HTMLDivElement | undefined>();
+
+  let dragFromIndex = $state<number | null>(null);
+  let dragTargetIndex = $state<number | null>(null);
+  let dragActive = $state(false);
+  let dragStartX = 0;
+  let suppressClickOnce = false;
+  let dragPointerId: number | null = null;
+  let cleanupDragListeners: (() => void) | null = null;
+
+  let tabMenuTab = $derived(tabMenuTabId ? (tabs.find((t) => t.id === tabMenuTabId) ?? null) : null);
+  let tabMenuIndex = $derived(tabMenuTabId ? tabs.findIndex((t) => t.id === tabMenuTabId) : -1);
+  let tabMenuCwd = $derived(tabMenuTabId ? (getTabCwd?.(tabMenuTabId) ?? '').trim() : '');
+  let tabMenuIsWsl = $derived(tabMenuTabId ? Boolean(isTabWsl?.(tabMenuTabId)) : false);
 
   function focusAndSelect(node: HTMLInputElement) {
     node.focus();
@@ -81,6 +116,7 @@
       menuOpen = false;
       return;
     }
+    closeTabMenu();
     const rect = (dropdownTriggerEl ?? controlsEl)?.getBoundingClientRect();
     if (rect) {
       const menuWidth = 220;
@@ -94,6 +130,136 @@
   function closeMenu() {
     menuOpen = false;
   }
+
+  function openTabMenu(e: MouseEvent, tabId: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeMenu();
+    const menuWidth = 210;
+    const estHeight = 250;
+    tabMenuLeft = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    tabMenuTop = Math.max(8, Math.min(e.clientY, window.innerHeight - estHeight - 8));
+    tabMenuTabId = tabId;
+  }
+
+  function closeTabMenu() {
+    tabMenuTabId = null;
+  }
+
+  function stopDrag() {
+    cleanupDragListeners?.();
+    cleanupDragListeners = null;
+    dragFromIndex = null;
+    dragTargetIndex = null;
+    dragActive = false;
+    dragPointerId = null;
+  }
+
+  function computeDropIndex(clientX: number, fromIndex: number): number {
+    if (!tabsScrollEl) return fromIndex;
+    const items = Array.from(tabsScrollEl.querySelectorAll<HTMLElement>('[data-tab-index]'));
+    if (items.length === 0) return fromIndex;
+    for (let i = 0; i < items.length; i += 1) {
+      const rect = items[i].getBoundingClientRect();
+      const mid = rect.left + rect.width / 2;
+      if (clientX < mid) {
+        return i;
+      }
+    }
+    return items.length - 1;
+  }
+
+  function handleTabPointerDown(e: PointerEvent, idx: number, tabId: string) {
+    if (e.button !== 0 || editingTabId === tabId || !onReorderTab || tabs.length < 2) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.tab-close') || target?.closest('.tab-rename-input')) return;
+
+    stopDrag();
+    dragFromIndex = idx;
+    dragTargetIndex = idx;
+    dragStartX = e.clientX;
+    dragPointerId = e.pointerId;
+
+    const onMove = (ev: PointerEvent) => {
+      if (dragPointerId !== null && ev.pointerId !== dragPointerId) return;
+      if (dragFromIndex === null) return;
+      if (!dragActive && Math.abs(ev.clientX - dragStartX) > 6) {
+        dragActive = true;
+        closeMenu();
+        closeTabMenu();
+      }
+      if (dragActive) {
+        dragTargetIndex = computeDropIndex(ev.clientX, dragFromIndex);
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      if (dragPointerId !== null && ev.pointerId !== dragPointerId) return;
+      const from = dragFromIndex;
+      const to = dragTargetIndex;
+      const wasDragging = dragActive;
+      stopDrag();
+      if (wasDragging) {
+        suppressClickOnce = true;
+        setTimeout(() => {
+          suppressClickOnce = false;
+        }, 0);
+        if (from !== null && to !== null && from !== to) {
+          onReorderTab?.(from, to);
+        }
+      }
+    };
+
+    const onCancel = () => {
+      stopDrag();
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    cleanupDragListeners = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }
+
+  $effect(() => {
+    return () => {
+      stopDrag();
+    };
+  });
+
+  $effect(() => {
+    if (!tabMenuTabId) return;
+
+    function handlePointerDown(e: PointerEvent) {
+      const target = e.target as Node | null;
+      if (target && tabMenuEl?.contains(target)) return;
+      closeTabMenu();
+    }
+
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeTabMenu();
+      }
+    }
+
+    function handleResize() {
+      closeTabMenu();
+    }
+
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleResize);
+    };
+  });
 
   $effect(() => {
     if (!menuOpen) return;
@@ -129,14 +295,29 @@
 </script>
 
 <header class="tab-bar" aria-label="标签栏">
-  <div class="tabs-scroll" role="tablist" aria-label="打开的标签页">
-    {#each tabs as tab (tab.id)}
+  <div class="tabs-scroll" role="tablist" aria-label="打开的标签页" bind:this={tabsScrollEl}>
+    {#each tabs as tab, idx (tab.id)}
       <div
         role="tab"
         tabindex={tab.id === activeTabId ? 0 : -1}
         aria-selected={tab.id === activeTabId}
-        class={['tab-item', tab.id === activeTabId && 'active']}
-        onclick={() => onSelectTab(tab.id)}
+        data-tab-index={idx}
+        class={[
+          'tab-item',
+          tab.id === activeTabId && 'active',
+          dragActive && dragFromIndex === idx && 'dragging',
+          dragActive && dragTargetIndex === idx && dragFromIndex !== null && dragFromIndex > idx && 'drop-before',
+          dragActive && dragTargetIndex === idx && dragFromIndex !== null && dragFromIndex < idx && 'drop-after',
+        ]}
+        onpointerdown={(e) => handleTabPointerDown(e, idx, tab.id)}
+        onclick={() => {
+          if (suppressClickOnce) {
+            suppressClickOnce = false;
+            return;
+          }
+          onSelectTab(tab.id);
+        }}
+        oncontextmenu={(e) => openTabMenu(e, tab.id)}
         onkeydown={(e) => {
           if (editingTabId === tab.id) return;
           if (e.key === 'Enter' || e.key === ' ') {
@@ -313,6 +494,109 @@
   </div>
 {/if}
 
+{#if tabMenuTab}
+  <div
+    class="profile-menu tab-context-menu"
+    role="menu"
+    aria-label="标签页操作菜单"
+    style:left={`${tabMenuLeft}px`}
+    style:top={`${tabMenuTop}px`}
+    bind:this={tabMenuEl}
+  >
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      onclick={() => {
+        const target = tabMenuTab;
+        closeTabMenu();
+        startRename(target);
+      }}
+    >
+      <span class="menu-item-name">重命名标签页</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      onclick={() => {
+        const id = tabMenuTab.id;
+        closeTabMenu();
+        onDuplicateTabCwd?.(id);
+      }}
+    >
+      <span class="menu-item-name">新建同目录标签页</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      disabled={!tabMenuCwd || tabMenuIsWsl}
+      onclick={() => {
+        const id = tabMenuTab.id;
+        closeTabMenu();
+        onOpenTabInExplorer?.(id);
+      }}
+    >
+      <span class="menu-item-name">在文件管理器中打开</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      disabled={!tabMenuCwd}
+      onclick={() => {
+        const id = tabMenuTab.id;
+        closeTabMenu();
+        onCopyTabCwd?.(id);
+      }}
+    >
+      <span class="menu-item-name">复制当前路径</span>
+    </button>
+
+    <div class="menu-separator" role="separator"></div>
+
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      disabled={tabs.length <= 1}
+      onclick={() => {
+        const id = tabMenuTab.id;
+        closeTabMenu();
+        onCloseOtherTabs?.(id);
+      }}
+    >
+      <span class="menu-item-name">关闭其他标签页</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      disabled={tabMenuIndex < 0 || tabMenuIndex >= tabs.length - 1}
+      onclick={() => {
+        const id = tabMenuTab.id;
+        closeTabMenu();
+        onCloseTabsToRight?.(id);
+      }}
+    >
+      <span class="menu-item-name">关闭右侧标签页</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      onclick={() => {
+        const id = tabMenuTab.id;
+        closeTabMenu();
+        onCloseTab(id);
+      }}
+    >
+      <span class="menu-item-name">关闭当前标签页</span>
+    </button>
+  </div>
+{/if}
+
 <style>
   .tab-bar {
     display: flex;
@@ -370,6 +654,32 @@
     background-color: var(--bg-elevated);
     color: var(--fg);
     box-shadow: inset 0 2px 0 var(--accent);
+  }
+
+  .tab-item.dragging {
+    opacity: 0.55;
+  }
+
+  .tab-item.drop-before {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .tab-item.drop-after {
+    box-shadow: inset -2px 0 0 var(--accent);
+  }
+
+  .tab-context-menu {
+    z-index: 1100;
+    width: 210px;
+  }
+
+  .menu-item:disabled {
+    opacity: 0.42;
+    cursor: default;
+  }
+
+  .menu-item:disabled:hover {
+    background: transparent;
   }
 
   .tab-badge {

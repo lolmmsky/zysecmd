@@ -198,6 +198,12 @@ export interface DirListing {
   truncated: boolean;
 }
 
+export interface GitInfo {
+  branch: string;
+  dirty: boolean;
+  detached: boolean;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -410,6 +416,10 @@ export async function fsResolveDir(
   baseCwd: string | null = null,
 ): Promise<string> {
   return invoke<string>('fs_resolve_dir', { path, baseCwd });
+}
+
+export async function gitInfo(cwd: string): Promise<GitInfo | null> {
+  return invoke<GitInfo | null>('git_info', { cwd });
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {

@@ -13,6 +13,7 @@
     dirFavoritesToggle,
     dirFavoritesUpsert,
     fsResolveDir,
+    gitInfo,
     historyRecordBestEffort,
     layoutSave,
     onConfigChanged,
@@ -21,12 +22,14 @@
     onQuitRequested,
     onWindowHidden,
     onWindowShown,
+    openExternal,
     ptyHasChildProcess,
     windowHideToTray,
     windowNew,
     type AppConfig,
     type DirFavorite,
     type Favorite,
+    type GitInfo,
     type RestoreSessionMode,
     type ShellProfile,
   } from './ipc';
@@ -50,6 +53,7 @@
     hydrateTab,
     listLeaves,
     moveFocus,
+    reorderTabs,
     serializeTab,
     setSplitRatio,
     splitLeaf,
@@ -77,7 +81,8 @@
 
   type PendingClose =
     | { kind: 'pane'; tabId: string; leafId: string }
-    | { kind: 'tab'; tabId: string };
+    | { kind: 'tab'; tabId: string }
+    | { kind: 'tabs'; tabIds: string[]; message: string };
 
   interface SerializedWindowLayout {
     version: 1;
@@ -190,6 +195,8 @@
 
   let pendingClose = $state<PendingClose | null>(null);
   let dirFavorites = $state<DirFavorite[]>([]);
+  let activeGitInfo = $state<GitInfo | null>(null);
+  let gitRefreshTick = $state(0);
 
   const paneMap = new Map<string, TerminalPane>();
   const customTitles = new Set<string>();
@@ -204,6 +211,8 @@
   let notificationPermissionAsked = false;
   let statusTimer: ReturnType<typeof setTimeout> | null = null;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let gitRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let gitRefreshSeq = 0;
   let lastSavedLayoutJson = '';
   let allowClose = false;
   let closingInProgress = false;
@@ -379,6 +388,9 @@
     if (tabIdx < 0) return;
     const tab = tabs[tabIdx];
     const isActiveTab = tab.id === activeTabId;
+    if (isActiveTab) {
+      gitRefreshTick += 1;
+    }
     if (!shouldNotify(info.durationMs, notifyAfterSecs, isActiveTab, windowFocused)) {
       return;
     }
@@ -1127,6 +1139,111 @@
     tabs[idx] = { ...tabs[idx], title };
   }
 
+  function reorderTab(fromIndex: number, toIndex: number) {
+    const next = reorderTabs(tabs, fromIndex, toIndex);
+    if (next.length !== tabs.length) return;
+    if (next.some((tab, i) => tab.id !== tabs[i].id)) {
+      tabs = next;
+    }
+  }
+
+  function getTabActiveLeaf(tabId: string): LeafNode | null {
+    const tab = tabs.find((t) => t.id === tabId);
+    return tab ? findLeaf(tab.root, tab.activePaneId) : null;
+  }
+
+  function getTabCwd(tabId: string): string {
+    return getTabActiveLeaf(tabId)?.cwd ?? '';
+  }
+
+  function isTabWsl(tabId: string): boolean {
+    const leaf = getTabActiveLeaf(tabId);
+    return leaf ? isWslProfile(leaf.profile) : false;
+  }
+
+  function duplicateTabCwd(tabId: string) {
+    const leaf = getTabActiveLeaf(tabId);
+    if (leaf) {
+      createTab(leaf.profile, leaf.cwd);
+    } else {
+      createTab();
+    }
+  }
+
+  function openTabInExplorer(tabId: string) {
+    const leaf = getTabActiveLeaf(tabId);
+    const cwd = leaf?.cwd.trim();
+    if (!leaf || !cwd || isWslProfile(leaf.profile)) return;
+    void openExternal(cwd).catch((err) => {
+      showTransientStatus(err instanceof Error ? err.message : String(err));
+    });
+  }
+
+  function copyTabCwd(tabId: string) {
+    const cwd = getTabCwd(tabId).trim();
+    if (!cwd) return;
+    void navigator.clipboard
+      .writeText(cwd)
+      .then(() => showTransientStatus('已复制当前路径'))
+      .catch((err) => {
+        showTransientStatus(err instanceof Error ? err.message : String(err));
+      });
+  }
+
+  async function requestCloseMultipleTabs(tabIds: string[], message: string) {
+    const targets = tabIds.filter((id) => tabs.some((t) => t.id === id) && !closingTabs.has(id));
+    if (targets.length === 0) return;
+    if (!confirmCloseRunning) {
+      for (const id of targets) {
+        performCloseTab(id);
+      }
+      return;
+    }
+    for (const id of targets) {
+      closingTabs.add(id);
+    }
+    try {
+      const checks = await Promise.all(
+        targets.flatMap((id) => {
+          const tab = tabs.find((t) => t.id === id);
+          return tab ? listLeaves(tab.root).map((leaf) => hasRunningProcess(leaf.id)) : [];
+        }),
+      );
+      const stillOpen = targets.filter((id) => tabs.some((t) => t.id === id));
+      if (stillOpen.length === 0) return;
+      if (checks.some(Boolean)) {
+        pendingClose = { kind: 'tabs', tabIds: stillOpen, message };
+      } else {
+        for (const id of stillOpen) {
+          performCloseTab(id);
+        }
+      }
+    } finally {
+      for (const id of targets) {
+        closingTabs.delete(id);
+      }
+    }
+  }
+
+  function requestCloseOtherTabs(tabId: string) {
+    const others = tabs.filter((t) => t.id !== tabId).map((t) => t.id);
+    if (others.length === 0) return;
+    void requestCloseMultipleTabs(
+      others,
+      `其他 ${others.length} 个标签页中仍有命令正在运行，确认全部关闭？`,
+    );
+  }
+
+  function requestCloseTabsToRight(tabId: string) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0 || idx >= tabs.length - 1) return;
+    const rightIds = tabs.slice(idx + 1).map((t) => t.id);
+    void requestCloseMultipleTabs(
+      rightIds,
+      `右侧 ${rightIds.length} 个标签页中仍有命令正在运行，确认全部关闭？`,
+    );
+  }
+
   function splitActive(dir: SplitDir) {
     if (!activeTab) return;
     const currentLeaf = findLeaf(activeTab.root, activeTab.activePaneId);
@@ -1308,6 +1425,10 @@
       clearTimeout(autosaveTimer);
       autosaveTimer = null;
     }
+    if (gitRefreshTimer !== null) {
+      clearTimeout(gitRefreshTimer);
+      gitRefreshTimer = null;
+    }
     if (
       bootComplete &&
       windowLabel === 'main' &&
@@ -1382,8 +1503,12 @@
     if (!pending) return;
     if (pending.kind === 'pane') {
       performClosePane(pending.tabId, pending.leafId);
-    } else {
+    } else if (pending.kind === 'tab') {
       performCloseTab(pending.tabId);
+    } else {
+      for (const id of pending.tabIds) {
+        performCloseTab(id);
+      }
     }
   }
 
@@ -1665,6 +1790,48 @@
       e.stopPropagation();
     }
   }
+
+  $effect(() => {
+    const cwd = activeLeaf?.cwd.trim() ?? '';
+    const profile = activeLeaf?.profile ?? '';
+    void gitRefreshTick;
+    if (windowHidden) {
+      return;
+    }
+    if (!cwd || isWslProfile(profile)) {
+      gitRefreshSeq += 1;
+      activeGitInfo = null;
+      if (gitRefreshTimer !== null) {
+        clearTimeout(gitRefreshTimer);
+        gitRefreshTimer = null;
+      }
+      return;
+    }
+    const seq = ++gitRefreshSeq;
+    if (gitRefreshTimer !== null) {
+      clearTimeout(gitRefreshTimer);
+    }
+    gitRefreshTimer = setTimeout(() => {
+      gitRefreshTimer = null;
+      void gitInfo(cwd)
+        .then((info) => {
+          if (seq === gitRefreshSeq) {
+            activeGitInfo = info;
+          }
+        })
+        .catch(() => {
+          if (seq === gitRefreshSeq) {
+            activeGitInfo = null;
+          }
+        });
+    }, 200);
+    return () => {
+      if (gitRefreshTimer !== null) {
+        clearTimeout(gitRefreshTimer);
+        gitRefreshTimer = null;
+      }
+    };
+  });
 
   $effect(() => {
     if (
@@ -2007,6 +2174,10 @@
       clearTimeout(autosaveTimer);
       autosaveTimer = null;
     }
+    if (gitRefreshTimer !== null) {
+      clearTimeout(gitRefreshTimer);
+      gitRefreshTimer = null;
+    }
     for (const pane of paneMap.values()) {
       pane.dispose();
     }
@@ -2035,6 +2206,14 @@
         });
       }}
       onOpenSettings={(tab) => openSettings(tab ?? 'general')}
+      onReorderTab={reorderTab}
+      onDuplicateTabCwd={duplicateTabCwd}
+      onOpenTabInExplorer={openTabInExplorer}
+      onCopyTabCwd={copyTabCwd}
+      onCloseOtherTabs={requestCloseOtherTabs}
+      onCloseTabsToRight={requestCloseTabsToRight}
+      {getTabCwd}
+      {isTabWsl}
     />
   {/if}
 
@@ -2160,6 +2339,7 @@
     <StatusBar
       cwd={activeLeaf.cwd}
       profile={activeLeaf.profile}
+      gitInfo={activeGitInfo}
       visible={showStatusBar}
       zoomed={activeTab?.zoomedPaneId !== null && activeTab?.zoomedPaneId !== undefined}
       isFavorite={activeCwdIsFavorite}
@@ -2264,7 +2444,9 @@
         <p class="modal-message">
           {pendingClose.kind === 'pane'
             ? '该窗格仍有命令正在运行，确认关闭？'
-            : '该标签页仍有命令正在运行，确认关闭？'}
+            : pendingClose.kind === 'tab'
+              ? '该标签页仍有命令正在运行，确认关闭？'
+              : pendingClose.message}
         </p>
         <div class="modal-actions">
           <button

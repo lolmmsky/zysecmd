@@ -335,3 +335,24 @@ export function hydrateTab(s: SerializedTab, makeId: () => string): TabState {
     badge: false,
   };
 }
+
+/** Moves the tab at `fromIndex` to `toIndex`, returning a new array without mutating `tabs`. */
+export function reorderTabs<T>(
+  tabs: readonly T[],
+  fromIndex: number,
+  toIndex: number,
+): T[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= tabs.length ||
+    toIndex >= tabs.length
+  ) {
+    return [...tabs];
+  }
+  const next = [...tabs];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}

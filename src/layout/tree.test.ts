@@ -6,6 +6,7 @@ import {
   hydrateTab,
   listLeaves,
   moveFocus,
+  reorderTabs,
   serializeTab,
   setSplitRatio,
   splitLeaf,
@@ -298,5 +299,15 @@ describe('layout tree', () => {
     expect(leaves.map((l) => l.profile)).toEqual(['cmd', 'pwsh', 'wsl:Ubuntu']);
     expect(leaves.map((l) => l.cwd)).toEqual(['C:\\a', 'C:\\b', '/home/u']);
     expect(new Set([hydrated.id, ...leaves.map((l) => l.id)]).size).toBe(4);
+  });
+
+  it('reorderTabs moves items immutably and ignores out-of-range or equal indices', () => {
+    const src = ['a', 'b', 'c', 'd'];
+    expect(reorderTabs(src, 0, 2)).toEqual(['b', 'c', 'a', 'd']);
+    expect(reorderTabs(src, 3, 1)).toEqual(['a', 'd', 'b', 'c']);
+    expect(reorderTabs(src, 1, 1)).toEqual(src);
+    expect(reorderTabs(src, -1, 2)).toEqual(src);
+    expect(reorderTabs(src, 1, 4)).toEqual(src);
+    expect(src).toEqual(['a', 'b', 'c', 'd']);
   });
 });

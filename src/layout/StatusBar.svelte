@@ -1,10 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import type { GitInfo } from '../ipc';
   import { splitPathSegments, type PathSegment } from './pathUtils';
 
   interface Props {
     cwd: string;
     profile: string;
+    gitInfo?: GitInfo | null;
     visible?: boolean;
     zoomed?: boolean;
     isFavorite?: boolean;
@@ -17,6 +19,7 @@
   let {
     cwd,
     profile,
+    gitInfo = null,
     visible = true,
     zoomed = false,
     isFavorite = false,
@@ -231,6 +234,16 @@
     </div>
 
     <div class="status-right">
+      {#if gitInfo}
+        <span
+          class={['status-git', gitInfo.dirty && 'dirty', gitInfo.detached && 'detached']}
+          title={gitInfo.detached
+            ? `分离头指针 ${gitInfo.branch}${gitInfo.dirty ? '（有未提交修改）' : ''}`
+            : `分支 ${gitInfo.branch}${gitInfo.dirty ? '（有未提交修改）' : ''}`}
+        >
+          ⎇ {gitInfo.branch}{gitInfo.dirty ? ' *' : ''}
+        </span>
+      {/if}
       {#if zoomed}
         <span class="status-zoom">ZOOM</span>
       {/if}
@@ -396,6 +409,28 @@
     align-items: center;
     gap: 10px;
     flex: 0 0 auto;
+  }
+
+  .status-git {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background-color: rgba(45, 212, 191, 0.12);
+    color: var(--accent);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .status-git.dirty {
+    background-color: rgba(250, 204, 21, 0.14);
+    color: #fde68a;
+  }
+
+  .status-git.detached {
+    border: 1px dashed rgba(148, 163, 184, 0.45);
   }
 
   .status-zoom {
