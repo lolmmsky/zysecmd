@@ -6,6 +6,8 @@ use crate::error::AppError;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 
 #[cfg(windows)]
@@ -37,9 +39,19 @@ pub fn build_command_value(exe_path: &str, placeholder: &str) -> String {
     format!("\"{exe_path}\" --cwd \"{placeholder}\\.\"")
 }
 
-/// Builds the Explorer `Icon` registry value pointing at the executable's main icon.
+/// Builds the quoted Explorer `Icon` registry value pointing at the executable's main icon.
 pub fn build_icon_value(exe_path: &str) -> String {
-    format!("{exe_path},0")
+    format!("\"{exe_path}\",0")
+}
+
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 fn normalize_cwd(raw: &str) -> Option<String> {
@@ -57,11 +69,14 @@ fn normalize_cwd(raw: &str) -> Option<String> {
         if stripped.is_empty() {
             trimmed.to_string()
         } else {
-            let bytes = stripped.as_bytes();
+            let base = stripped.trim_end_matches(['\\', '/']);
+            let bytes = base.as_bytes();
             if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                format!("{stripped}\\")
+                format!("{base}\\")
+            } else if base.is_empty() {
+                trimmed.to_string()
             } else {
-                stripped.to_string()
+                base.to_string()
             }
         }
     } else {
@@ -89,14 +104,37 @@ pub fn parse_cwd_from_args(args: &[String]) -> Option<String> {
     None
 }
 
+#[cfg(any(windows, test))]
+fn has_non_empty_reg_sz_value(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        if let Some((before, after)) = line.split_once("REG_SZ") {
+            let bounded_before = before.ends_with([' ', '\t']);
+            let bounded_after = after.is_empty() || after.starts_with([' ', '\t']);
+            let value = after.trim();
+            bounded_before && bounded_after && !value.is_empty() && value != "(value not set)"
+        } else {
+            false
+        }
+    })
+}
+
 fn current_exe_path() -> AppResult<String> {
     let exe = std::env::current_exe()?;
-    Ok(exe.to_string_lossy().into_owned())
+    Ok(strip_verbatim_prefix(&exe.to_string_lossy()))
+}
+
+#[cfg(windows)]
+fn reg_exe_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("reg.exe")
 }
 
 #[cfg(windows)]
 fn reg_command() -> Command {
-    let mut cmd = Command::new("reg.exe");
+    let mut cmd = Command::new(reg_exe_path());
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
@@ -148,7 +186,9 @@ fn reg_default_value_exists(key: &str) -> bool {
     reg_command()
         .args(["query", key, "/ve"])
         .output()
-        .map(|o| o.status.success())
+        .map(|o| {
+            o.status.success() && has_non_empty_reg_sz_value(&String::from_utf8_lossy(&o.stdout))
+        })
         .unwrap_or(false)
 }
 
@@ -221,6 +261,10 @@ mod tests {
             parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", r"D:\my folder\."])),
             Some(r"D:\my folder".to_string())
         );
+        assert_eq!(
+            normalize_cwd(r"D:\my folder\\."),
+            Some(r"D:\my folder".to_string())
+        );
     }
 
     #[test]
@@ -233,6 +277,7 @@ mod tests {
             parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", r"D:\\."])),
             Some(r"D:\".to_string())
         );
+        assert_eq!(normalize_cwd("D:/."), Some(r"D:\".to_string()));
     }
 
     #[test]
@@ -289,7 +334,56 @@ mod tests {
         );
         assert_eq!(
             build_icon_value(exe),
-            r"C:\Users\demo\AppData\Local\zysecmd\zysecmd.exe,0"
+            r#""C:\Users\demo\AppData\Local\zysecmd\zysecmd.exe",0"#
         );
+
+        let exe_with_spaces = r"C:\Program Files\zysecmd\zysecmd.exe";
+        assert_eq!(
+            build_command_value(exe_with_spaces, "%V"),
+            r#""C:\Program Files\zysecmd\zysecmd.exe" --cwd "%V\.""#
+        );
+        assert_eq!(
+            build_icon_value(exe_with_spaces),
+            r#""C:\Program Files\zysecmd\zysecmd.exe",0"#
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_normalizes_extended_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Program Files\zysecmd\zysecmd.exe"),
+            r"C:\Program Files\zysecmd\zysecmd.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\zysecmd.exe"),
+            r"\\server\share\zysecmd.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\zysecmd.exe"),
+            r"C:\zysecmd.exe"
+        );
+    }
+
+    #[test]
+    fn has_non_empty_reg_sz_value_validates_type_and_content() {
+        let valid_en = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (Default)    REG_SZ    \"C:\\zysecmd.exe\" --cwd \"%1\\.\"\r\n";
+        let valid_zh = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (默认)    REG_SZ    \"C:\\zysecmd.exe\" --cwd \"%1\\.\"\r\n";
+        let empty = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (Default)    REG_SZ    \r\n";
+        let unset = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (Default)    REG_SZ    (value not set)\r\n";
+        let wrong_type = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (Default)    REG_DWORD    0x1\r\n";
+        assert!(has_non_empty_reg_sz_value(valid_en));
+        assert!(has_non_empty_reg_sz_value(valid_zh));
+        assert!(!has_non_empty_reg_sz_value(empty));
+        assert!(!has_non_empty_reg_sz_value(unset));
+        assert!(!has_non_empty_reg_sz_value(wrong_type));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reg_exe_path_points_to_system32() {
+        let path = reg_exe_path();
+        assert!(path.is_absolute());
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        assert!(lower.ends_with(r"\system32\reg.exe"), "unexpected reg path: {lower}");
     }
 }

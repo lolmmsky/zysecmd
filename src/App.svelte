@@ -173,6 +173,7 @@
   let lastSavedLayoutJson = '';
   let allowClose = false;
   let closingInProgress = false;
+  let skipSessionAutosave = false;
 
   let activeTab = $derived(tabs.find((t) => t.id === activeTabId) ?? null);
   let activeLeaf = $derived(
@@ -1379,6 +1380,7 @@
     if (
       !bootComplete ||
       windowLabel !== 'main' ||
+      skipSessionAutosave ||
       pendingRestoreLayout !== null ||
       tabs.length === 0
     ) {
@@ -1393,7 +1395,12 @@
     }
     autosaveTimer = setTimeout(() => {
       autosaveTimer = null;
-      if (windowLabel !== 'main' || pendingRestoreLayout !== null || tabs.length === 0) {
+      if (
+        windowLabel !== 'main' ||
+        skipSessionAutosave ||
+        pendingRestoreLayout !== null ||
+        tabs.length === 0
+      ) {
         return;
       }
       const latestJson = JSON.stringify(serializeCurrentLayout());
@@ -1445,7 +1452,12 @@
             clearTimeout(autosaveTimer);
             autosaveTimer = null;
           }
-          if (bootComplete && pendingRestoreLayout === null && tabs.length > 0) {
+          if (
+            bootComplete &&
+            !skipSessionAutosave &&
+            pendingRestoreLayout === null &&
+            tabs.length > 0
+          ) {
             const json = JSON.stringify(serializeCurrentLayout());
             try {
               await layoutSave(LAST_SESSION_KEY, json);
@@ -1564,6 +1576,9 @@
             createTab(getDefaultProfile());
           }
         } else if (bootstrap?.initialCwd) {
+          if (windowLabel === 'main') {
+            skipSessionAutosave = true;
+          }
           createTab(getDefaultProfile(), bootstrap.initialCwd);
         } else if (windowLabel === 'main') {
           if (restoreSessionMode === 'never') {

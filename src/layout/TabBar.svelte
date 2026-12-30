@@ -235,7 +235,7 @@
       aria-label="设置与主题"
       onclick={() => {
         closeMenu();
-        onOpenSettings?.('general');
+        onOpenSettings?.('appearance');
       }}
     >
       <span class="settings-icon" aria-hidden="true">⚙</span>
