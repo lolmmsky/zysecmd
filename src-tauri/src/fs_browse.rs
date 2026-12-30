@@ -7,6 +7,8 @@ pub const MAX_ENTRIES: usize = 2000;
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -394,8 +396,68 @@ pub(crate) fn list_directory_with_options(
     })
 }
 
+/// Iteratively resolves symlink and NTFS junction hops (up to `max_hops`)
+/// validating every path and link target with `validate_safe_local_path` so
+/// multi-hop symlinks or junctions pointing to UNC/device paths are rejected
+/// before calling `metadata`/`read_dir`/`read_to_string`.
+pub fn resolve_safe_local_path_no_unc(raw: &Path, max_hops: usize) -> Option<PathBuf> {
+    let mut current = raw.to_path_buf();
+    for _ in 0..=max_hops {
+        let cur_str = current.to_str()?;
+        let check_str = match cur_str.strip_prefix(r"\\?\") {
+            Some(rest) if has_windows_drive_prefix(rest) => rest,
+            Some(_) => return None,
+            None => cur_str,
+        };
+        let safe = validate_safe_local_path(check_str).ok()?;
+        let path = PathBuf::from(safe);
+        let sym_meta = fs::symlink_metadata(&path).ok()?;
+
+        let is_reparse = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                sym_meta.file_type().is_symlink()
+                    || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            }
+            #[cfg(not(windows))]
+            {
+                sym_meta.file_type().is_symlink()
+            }
+        };
+
+        if !is_reparse {
+            return Some(path);
+        }
+
+        match fs::read_link(&path) {
+            Ok(target) => {
+                if !is_safe_link_target(&target) {
+                    return None;
+                }
+                let stripped_target = target
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(r"\\?\"))
+                    .filter(|rest| has_windows_drive_prefix(rest))
+                    .map(PathBuf::from)
+                    .unwrap_or(target);
+                let next = if stripped_target.is_absolute() {
+                    stripped_target
+                } else {
+                    path.parent()?.join(stripped_target)
+                };
+                current = normalize_lexical(&next);
+            }
+            Err(_) if sym_meta.file_type().is_symlink() => return None,
+            // Non-symlink reparse points (e.g. OneDrive cloud placeholders) do not redirect via read_link.
+            Err(_) => return Some(path),
+        }
+    }
+    None
+}
+
 /// Validates dropped OS paths against local-path safety checks (blocking UNC,
-/// device paths, ADS colons, control chars, and unsafe symlink targets) and
+/// device paths, ADS colons, control chars, and unsafe symlink/junction chains) and
 /// reports whether each existing entry is a directory.
 pub fn inspect_dropped_paths(paths: &[String]) -> Vec<DroppedPathInfo> {
     let mut out = Vec::with_capacity(paths.len());
@@ -409,23 +471,15 @@ pub fn inspect_dropped_paths(paths: &[String]) -> Vec<DroppedPathInfo> {
             continue;
         };
         let path = Path::new(safe);
-        let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        let Some(resolved) = resolve_safe_local_path_no_unc(path, 8) else {
             continue;
         };
-        let is_dir = if sym_meta.file_type().is_symlink() {
-            let Ok(target) = fs::read_link(path) else {
-                continue;
-            };
-            if !is_safe_link_target(&target) {
-                continue;
-            }
-            match fs::metadata(path) {
-                Ok(meta) => meta.is_dir(),
-                Err(_) => continue,
-            }
-        } else if sym_meta.is_dir() {
+        let Ok(meta) = fs::metadata(&resolved) else {
+            continue;
+        };
+        let is_dir = if meta.is_dir() {
             true
-        } else if sym_meta.is_file() {
+        } else if meta.is_file() {
             false
         } else {
             continue;

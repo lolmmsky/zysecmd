@@ -534,56 +534,68 @@ impl ConfigManager {
                         }
                     }
 
-                    // Serialize disk read + validation + in-memory swap + emit with update_with()
-                    // so a stale watcher snapshot can never overwrite a concurrent config_update.
-                    let _guard = write_lock.lock();
-                    let text = match fs::read_to_string(&config_path) {
-                        Ok(content) => content,
-                        Err(err) => {
-                            tracing::warn!(
-                                "failed to read {} during hot reload: {err}",
-                                config_path.display()
-                            );
-                            continue;
-                        }
-                    };
-
-                    let (mut next_cfg, filter) = match parse_and_validate(&text) {
-                        Ok(parsed) => parsed,
-                        Err(err) => {
-                            tracing::warn!(
-                                "keeping previous valid config; invalid {}: {err}",
-                                config_path.display()
-                            );
-                            continue;
-                        }
-                    };
-
-                    let (changed, hk_update) = {
-                        let mut guard = current.write();
-                        if next_cfg.profiles.is_empty() && !guard.profiles.is_empty() {
-                            next_cfg.profiles = guard.profiles.clone();
-                        }
-                        if *guard == next_cfg {
-                            (false, None)
-                        } else {
-                            let prev_hk = guard.general.global_hotkey.clone();
-                            *guard = next_cfg.clone();
-                            let update = if prev_hk.trim() != next_cfg.general.global_hotkey.trim() {
-                                Some(next_cfg.general.global_hotkey.clone())
-                            } else {
-                                None
-                            };
-                            (true, update)
-                        }
-                    };
-
-                    if changed {
-                        if let Some(combo) = hk_update {
-                            if let Err(err) = crate::hotkey::update_hotkey(&app, &combo) {
-                                tracing::warn!("hot-reload global_hotkey failed: {err}");
+                    // Serialize disk read + validation + in-memory swap with update_with(),
+                    // but release `write_lock` BEFORE calling `hotkey::update_hotkey` (which
+                    // dispatches to the main thread) to prevent lock-inversion deadlocks.
+                    let (mut next_cfg, filter, prev_hk, hk_changed) = {
+                        let _guard = write_lock.lock();
+                        let text = match fs::read_to_string(&config_path) {
+                            Ok(content) => content,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "failed to read {} during hot reload: {err}",
+                                    config_path.display()
+                                );
+                                continue;
                             }
+                        };
+
+                        let (mut parsed_cfg, parsed_filter) = match parse_and_validate(&text) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "keeping previous valid config; invalid {}: {err}",
+                                    config_path.display()
+                                );
+                                continue;
+                            }
+                        };
+
+                        let guard = current.read();
+                        if parsed_cfg.profiles.is_empty() && !guard.profiles.is_empty() {
+                            parsed_cfg.profiles = guard.profiles.clone();
                         }
+                        if *guard == parsed_cfg {
+                            continue;
+                        }
+                        let prev = guard.general.global_hotkey.clone();
+                        let changed = prev.trim() != parsed_cfg.general.global_hotkey.trim();
+                        (parsed_cfg, parsed_filter, prev, changed)
+                    };
+
+                    if hk_changed {
+                        if let Err(err) =
+                            crate::hotkey::update_hotkey(&app, &next_cfg.general.global_hotkey)
+                        {
+                            tracing::warn!(
+                                "hot-reload global_hotkey failed; keeping previous hotkey: {err}"
+                            );
+                            next_cfg.general.global_hotkey = prev_hk;
+                        }
+                    }
+
+                    let should_emit = {
+                        let _guard = write_lock.lock();
+                        let mut guard = current.write();
+                        if *guard == next_cfg {
+                            false
+                        } else {
+                            *guard = next_cfg.clone();
+                            true
+                        }
+                    };
+
+                    if should_emit {
                         apply_config_to_handles(&next_cfg, filter, &state);
                         emit_config_changed(&app, &next_cfg);
                     }

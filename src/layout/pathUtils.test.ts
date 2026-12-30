@@ -107,13 +107,16 @@ describe('normalizePathKey', () => {
 });
 
 describe('formatDroppedPaths', () => {
-  it('quotes cmd paths when containing spaces or metacharacters and strips embedded quotes', () => {
+  it('quotes cmd paths safely, strips trailing backslash, and blocks %/!/" expansion', () => {
     expect(formatDroppedPaths(['L:\\a\\b.txt', 'C:\\My Docs\\a&b.txt'], 'cmd')).toBe(
       'L:\\a\\b.txt "C:\\My Docs\\a&b.txt"',
     );
-    expect(formatDroppedPaths(['C:\\bad"name\\x.txt', 'C:\\dir\nname'], 'cmd')).toBe(
-      'C:\\badname\\x.txt C:\\dirname',
+    expect(formatDroppedPaths(['C:\\My Folder\\', 'C:\\', 'C:\\dir\nname'], 'cmd')).toBe(
+      '"C:\\My Folder" C:\\ C:\\dirname',
     );
+    expect(
+      formatDroppedPaths(['C:\\bad"name\\x.txt', 'C:\\%TEMP%\\x.txt', 'C:\\!bang!\\x.txt'], 'cmd'),
+    ).toBe('');
   });
 
   it('escapes PowerShell single quotes including Unicode curly quotes', () => {

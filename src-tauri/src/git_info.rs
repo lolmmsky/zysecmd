@@ -1,4 +1,4 @@
-use crate::fs_browse::validate_safe_local_path;
+use crate::fs_browse::{resolve_safe_local_path_no_unc, validate_safe_local_path};
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
@@ -55,13 +55,15 @@ fn find_repo_location(start: &Path) -> Option<RepoLocation> {
                 });
             }
             if meta.is_file() {
-                let text = fs::read_to_string(&dot_git).ok()?;
+                let safe_dot_git = resolve_safe_local_path_no_unc(&dot_git, 8)?;
+                let text = fs::read_to_string(safe_dot_git).ok()?;
                 let gitdir_raw = parse_gitdir_file(&text)?;
                 let resolved = resolve_gitdir_path(current, &gitdir_raw)?;
-                if resolved.is_dir() {
+                let safe_gitdir = resolve_safe_local_path_no_unc(&resolved, 8)?;
+                if safe_gitdir.is_dir() {
                     return Some(RepoLocation {
                         repo_root: current.to_path_buf(),
-                        git_dir: resolved,
+                        git_dir: safe_gitdir,
                     });
                 }
                 return None;
@@ -129,6 +131,10 @@ fn is_git_dirty(repo_root: &Path, timeout: Duration) -> bool {
     cmd.arg("-C")
         .arg(repo_root)
         .arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.untrackedCache=false")
         .arg("status")
         .arg("--porcelain=v1")
         .arg("-uno")
@@ -216,13 +222,13 @@ fn is_git_dirty(repo_root: &Path, timeout: Duration) -> bool {
 
 pub fn inspect_git_info(cwd: &str) -> Option<GitInfo> {
     let safe_cwd = validate_safe_local_path(cwd).ok()?;
-    let cwd_path = Path::new(safe_cwd);
+    let cwd_path = resolve_safe_local_path_no_unc(Path::new(safe_cwd), 8)?;
     if !cwd_path.is_dir() {
         return None;
     }
 
-    let repo = find_repo_location(cwd_path)?;
-    let head_path = repo.git_dir.join("HEAD");
+    let repo = find_repo_location(&cwd_path)?;
+    let head_path = resolve_safe_local_path_no_unc(&repo.git_dir.join("HEAD"), 8)?;
     let head_text = fs::read_to_string(head_path).ok()?;
     let (branch, detached) = parse_head_content(&head_text)?;
     let dirty = is_git_dirty(&repo.repo_root, GIT_STATUS_TIMEOUT);

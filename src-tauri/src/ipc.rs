@@ -349,35 +349,42 @@ pub fn config_get(state: State<'_, AppState>) -> AppConfig {
 }
 
 #[tauri::command]
-pub fn config_update(
+pub async fn config_update(
     app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> AppResult<AppConfig> {
-    let mut candidate = config;
-    if candidate.profiles.is_empty() {
-        candidate.profiles = state.config_manager.get().profiles;
-    }
-    let _ = crate::config::validate_config(&candidate)?;
-    let prev_hotkey = state.config_manager.get().general.global_hotkey;
-    let hotkey_changed = prev_hotkey.trim() != candidate.general.global_hotkey.trim();
-    if hotkey_changed {
-        crate::hotkey::update_hotkey(&app, &candidate.general.global_hotkey)?;
-    }
-
+    let config_manager = Arc::clone(&state.config_manager);
     let handles = state.handles();
-    match state.config_manager.update_with(candidate, |saved, filter| {
-        apply_config_to_handles(saved, filter, &handles);
-        emit_config_changed(&app, saved);
-    }) {
-        Ok(saved) => Ok(saved),
-        Err(err) => {
-            if hotkey_changed {
-                let _ = crate::hotkey::update_hotkey(&app, &prev_hotkey);
-            }
-            Err(err)
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let prev_cfg = config_manager.get();
+        let mut candidate = config;
+        if candidate.profiles.is_empty() {
+            candidate.profiles = prev_cfg.profiles.clone();
         }
-    }
+        let _ = crate::config::validate_config(&candidate)?;
+        let prev_hotkey = prev_cfg.general.global_hotkey;
+        let hotkey_changed = prev_hotkey.trim() != candidate.general.global_hotkey.trim();
+        if hotkey_changed {
+            crate::hotkey::update_hotkey(&app_handle, &candidate.general.global_hotkey)?;
+        }
+
+        match config_manager.update_with(candidate, |saved, filter| {
+            apply_config_to_handles(saved, filter, &handles);
+            emit_config_changed(&app_handle, saved);
+        }) {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                if hotkey_changed {
+                    let _ = crate::hotkey::update_hotkey(&app_handle, &prev_hotkey);
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("failed to join config_update: {e}")))?
 }
 
 #[tauri::command]
@@ -700,54 +707,65 @@ pub async fn backup_export(state: State<'_, AppState>) -> AppResult<String> {
 }
 
 #[tauri::command]
-pub fn backup_import(
+pub async fn backup_import(
     app: AppHandle,
     state: State<'_, AppState>,
     json: String,
     mode: crate::backup::BackupImportMode,
 ) -> AppResult<crate::backup::BackupImportReport> {
-    let prev_cfg = state.config_manager.get();
-    let (bundle, mut next_cfg) =
-        crate::backup::prepare_and_validate_backup(&json, prev_cfg.profiles.clone())?;
-
-    let prev_hotkey = prev_cfg.general.global_hotkey.clone();
-    let mut hotkey_changed = prev_hotkey.trim() != next_cfg.general.global_hotkey.trim();
-    let mut hotkey_warning: Option<String> = None;
-    if hotkey_changed {
-        if let Err(err) = crate::hotkey::update_hotkey(&app, &next_cfg.general.global_hotkey) {
-            hotkey_warning = Some(format!("全局快捷键未能应用（保留原设置）：{err}"));
-            next_cfg.general.global_hotkey = prev_hotkey.clone();
-            hotkey_changed = false;
-        }
-    }
-
-    let mut report = match crate::backup::apply_db_import(&state.db, &bundle, mode, now_unix_ms()) {
-        Ok(report) => report,
-        Err(err) => {
-            if hotkey_changed {
-                let _ = crate::hotkey::update_hotkey(&app, &prev_hotkey);
-            }
-            return Err(err);
-        }
-    };
-    report.hotkey_warning = hotkey_warning;
-
+    let db = state.db.clone();
+    let config_manager = Arc::clone(&state.config_manager);
     let handles = state.handles();
-    if let Err(err) = state.config_manager.update_with(next_cfg, |saved, filter| {
-        apply_config_to_handles(saved, filter, &handles);
-        emit_config_changed(&app, saved);
-    }) {
-        if hotkey_changed {
-            let _ = crate::hotkey::update_hotkey(&app, &prev_hotkey);
-        }
-        emit_dir_favorites_changed(&app, &state.dir_favorites_store);
-        emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
-        return Err(err);
-    }
+    let dir_favorites_store = state.dir_favorites_store.clone();
+    let ssh_hosts_store = state.ssh_hosts_store.clone();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let prev_cfg = config_manager.get();
+        let (bundle, mut next_cfg) =
+            crate::backup::prepare_and_validate_backup(&json, prev_cfg.profiles.clone())?;
 
-    emit_dir_favorites_changed(&app, &state.dir_favorites_store);
-    emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
-    Ok(report)
+        let prev_hotkey = prev_cfg.general.global_hotkey.clone();
+        let mut hotkey_changed = prev_hotkey.trim() != next_cfg.general.global_hotkey.trim();
+        let mut hotkey_warning: Option<String> = None;
+        if hotkey_changed {
+            if let Err(err) =
+                crate::hotkey::update_hotkey(&app_handle, &next_cfg.general.global_hotkey)
+            {
+                hotkey_warning = Some(format!("全局快捷键未能应用（保留原设置）：{err}"));
+                next_cfg.general.global_hotkey = prev_hotkey.clone();
+                hotkey_changed = false;
+            }
+        }
+
+        let mut report = match crate::backup::apply_db_import_with_commit_hook(
+            &db,
+            &bundle,
+            mode,
+            now_unix_ms(),
+            || {
+                let _ = config_manager.update_with(next_cfg.clone(), |saved, filter| {
+                    apply_config_to_handles(saved, filter, &handles);
+                    emit_config_changed(&app_handle, saved);
+                })?;
+                Ok(())
+            },
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                if hotkey_changed {
+                    let _ = crate::hotkey::update_hotkey(&app_handle, &prev_hotkey);
+                }
+                return Err(err);
+            }
+        };
+        report.hotkey_warning = hotkey_warning;
+
+        emit_dir_favorites_changed(&app_handle, &dir_favorites_store);
+        emit_ssh_hosts_changed(&app_handle, &ssh_hosts_store);
+        Ok(report)
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("failed to join backup_import: {e}")))?
 }
 
 pub fn create_app_window(

@@ -220,7 +220,7 @@
   let overlayLoadToken = 0;
   let windowLabel = 'main';
   let windowFocused = true;
-  let windowHidden = false;
+  let windowHidden = $state(false);
   let notificationPermissionAsked = false;
   let statusTimer: ReturnType<typeof setTimeout> | null = null;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1170,10 +1170,11 @@
     const leaf = activeLeaf;
     const pane = leaf ? paneMap.get(leaf.id) : null;
     if (!leaf || !pane) return;
+    const isSsh = sshLeafTargets.has(leaf.id);
     const formatted = formatDroppedPaths(
       paths,
-      resolveProfileShellKind(leaf.profile),
-      isWslProfile(leaf.profile),
+      isSsh ? 'bash' : resolveProfileShellKind(leaf.profile),
+      !isSsh && isWslProfile(leaf.profile),
     );
     if (!formatted) {
       showTransientStatus('已拦截不安全的路径');
@@ -2274,14 +2275,23 @@
         } else if (payload.type === 'drop') {
           dragHovering = false;
           if (!activeLeaf || isAnyOverlayOpen() || pendingClose !== null) return;
+          const dropLeafId = activeLeaf.id;
           void fsInspectPaths(payload.paths)
             .then((items) => {
-              if (cancelled || !activeLeaf) return;
+              if (
+                cancelled ||
+                !activeLeaf ||
+                activeLeaf.id !== dropLeafId ||
+                isAnyOverlayOpen() ||
+                pendingClose !== null
+              ) {
+                return;
+              }
               if (items.length === 0) {
                 showTransientStatus('已拦截不安全的路径');
                 return;
               }
-              if (items.length === 1 && items[0].isDir) {
+              if (items.length === 1 && items[0].isDir && !sshLeafTargets.has(dropLeafId)) {
                 pendingDroppedDir = items[0].path;
               } else {
                 pendingDroppedDir = null;

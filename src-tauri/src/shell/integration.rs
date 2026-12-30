@@ -165,7 +165,7 @@ pub fn detect_clink() -> bool {
         if let Ok(output) = cmd.output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-                if stdout.contains("clink") {
+                if is_clink_autorun(&stdout) {
                     return true;
                 }
             }
@@ -173,6 +173,19 @@ pub fn detect_clink() -> bool {
     }
 
     false
+}
+
+fn is_clink_autorun(reg_output_lower: &str) -> bool {
+    [
+        "clink.bat",
+        "clink.exe",
+        "clink_x64.exe",
+        "clink_x86.exe",
+        r"\clink\",
+        "/clink/",
+    ]
+    .iter()
+    .any(|needle| reg_output_lower.contains(needle))
 }
 
 /// Builds shell launch args and environment variables for the requested profile.

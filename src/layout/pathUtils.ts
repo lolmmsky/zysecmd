@@ -91,7 +91,8 @@ function stripAsciiControlChars(input: string): string {
 
 const POSIX_NEEDS_QUOTE_RE = /[\s'"$`\\;|&<>()!*?[\]{}#~]/;
 const PWSH_NEEDS_QUOTE_RE = /[\s'"\u2018-\u201b$`&|;<>(){}[\]@#,~]/;
-const CMD_NEEDS_QUOTE_RE = /[\s&|<>^()%!;,=]/;
+const CMD_NEEDS_QUOTE_RE = /[\s&|<>^();,=]/;
+const CMD_UNSAFE_EXPAND_RE = /["%!]/;
 
 /**
  * Formats dropped local file/folder paths for safe pasting into the active shell.
@@ -136,10 +137,20 @@ export function formatDroppedPaths(
       continue;
     }
 
-    const cmdSafe = clean.replace(/"/g, '');
+    // Reject ", %, and ! in cmd.exe because double quotes do not suppress %VAR% / !VAR! expansion.
+    if (CMD_UNSAFE_EXPAND_RE.test(clean)) {
+      continue;
+    }
+    // Strip trailing backslashes on non-root Windows paths so `"C:\dir\"` cannot escape the closing quote.
+    let cmdSafe = clean;
+    while (cmdSafe.length > 3 && cmdSafe.endsWith('\\')) {
+      cmdSafe = cmdSafe.slice(0, -1);
+    }
     if (!cmdSafe) continue;
-    if (CMD_NEEDS_QUOTE_RE.test(cmdSafe)) {
-      formatted.push(`"${cmdSafe}"`);
+    if (CMD_NEEDS_QUOTE_RE.test(cmdSafe) || (cmdSafe.length === 3 && /^[a-zA-Z]:\\$/.test(cmdSafe))) {
+      // Avoid `"C:\"` escaping the closing quote in MSVC argv parsing.
+      const isWinDriveRoot = cmdSafe.length === 3 && /^[a-zA-Z]:\\$/.test(cmdSafe);
+      formatted.push(isWinDriveRoot ? cmdSafe : `"${cmdSafe}"`);
     } else {
       formatted.push(cmdSafe);
     }

@@ -506,7 +506,7 @@
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       backupSuccess = `已导出备份文件：${a.download}`;
     } catch (err) {
       backupError = err instanceof Error ? err.message : String(err);

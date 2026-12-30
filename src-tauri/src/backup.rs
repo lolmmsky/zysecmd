@@ -1,6 +1,8 @@
 use crate::config::{validate_config, AppConfig};
 use crate::error::{AppError, AppResult};
+use crate::fs_browse::validate_safe_local_path;
 use crate::shell::ShellProfile;
+use crate::store::dir_favorites::{clean_favorite_path, derive_dir_name};
 use crate::store::{
     normalize_path_key, validate_ssh_host, Db, DirFavorite, DirFavoritesStore, Favorite,
     FavoritesStore, SshHost, SshHostsStore, LAST_SESSION_KEY,
@@ -103,51 +105,23 @@ pub fn export_backup(db: &Db, config: &AppConfig, now_ms: i64) -> AppResult<Stri
         .map_err(|e| AppError::Serialization(format!("序列化备份 JSON 失败: {e}")))
 }
 
-fn clean_opt_str(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn clean_dir_path_for_backup(raw: &str) -> AppResult<String> {
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(AppError::InvalidInput("收藏目录路径包含非法控制字符".to_string()));
+fn clean_opt_str(raw: Option<&str>, label: &str) -> AppResult<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if has_control_char(s) {
+        return Err(AppError::InvalidInput(format!("{label} 包含非法控制字符")));
     }
-    let mut s = raw.trim().to_string();
-    if s.is_empty() {
-        return Err(AppError::InvalidInput("收藏目录路径不能为空".to_string()));
-    }
-    while s.ends_with('/') || s.ends_with('\\') {
-        let is_single_root = s.len() == 1;
-        let bytes = s.as_bytes();
-        let is_win_drive_root =
-            s.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-        if is_single_root || is_win_drive_root {
-            break;
-        }
-        s.pop();
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        s.push('\\');
-    }
-    Ok(s)
-}
-
-fn derive_dir_name(cleaned_path: &str) -> String {
-    let trimmed = cleaned_path.trim_end_matches(['/', '\\']);
+    let trimmed = s.trim();
     if trimmed.is_empty() {
-        return cleaned_path.to_string();
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return format!("{trimmed}\\");
-    }
-    trimmed
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or(cleaned_path)
-        .to_string()
 }
 
 /// Parses and validates an imported backup bundle before any database or config writes occur.
@@ -183,6 +157,9 @@ pub fn prepare_and_validate_backup(
     let _ = validate_config(&next_cfg)?;
 
     for fav in &mut bundle.favorites {
+        if has_control_char(&fav.name) {
+            return Err(AppError::InvalidInput("备份中的收藏命令名称包含非法控制字符".to_string()));
+        }
         let name = fav.name.trim().to_string();
         if name.is_empty() {
             return Err(AppError::InvalidInput("备份中的收藏命令名称不能为空".to_string()));
@@ -191,13 +168,17 @@ pub fn prepare_and_validate_backup(
             return Err(AppError::InvalidInput("备份中的收藏命令模板不能为空".to_string()));
         }
         fav.name = name;
-        fav.description = clean_opt_str(fav.description.as_deref());
-        fav.tags = clean_opt_str(fav.tags.as_deref());
-        fav.shell = clean_opt_str(fav.shell.as_deref());
+        fav.description = clean_opt_str(fav.description.as_deref(), "收藏命令说明")?;
+        fav.tags = clean_opt_str(fav.tags.as_deref(), "收藏命令标签")?;
+        fav.shell = clean_opt_str(fav.shell.as_deref(), "收藏命令 Shell")?;
     }
 
     for df in &mut bundle.dir_favorites {
-        let cleaned_path = clean_dir_path_for_backup(&df.path)?;
+        let cleaned_path = clean_favorite_path(&df.path)?;
+        validate_safe_local_path(&cleaned_path)?;
+        if has_control_char(&df.name) {
+            return Err(AppError::InvalidInput("备份中的收藏目录名称包含非法控制字符".to_string()));
+        }
         let name = match df.name.trim() {
             "" => derive_dir_name(&cleaned_path),
             other => other.to_string(),
@@ -290,172 +271,197 @@ fn load_existing_ssh_map(tx: &Transaction<'_>) -> AppResult<HashMap<(String, Str
     Ok(map)
 }
 
+pub fn apply_db_import_tx(
+    tx: &Transaction<'_>,
+    bundle: &BackupBundle,
+    mode: BackupImportMode,
+    now_ms: i64,
+) -> AppResult<BackupImportReport> {
+    if mode == BackupImportMode::Replace {
+        tx.execute("DELETE FROM favorites", [])
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        tx.execute("DELETE FROM dir_favorites", [])
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        tx.execute("DELETE FROM layouts WHERE name != ?1", [LAST_SESSION_KEY])
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        tx.execute("DELETE FROM ssh_hosts", [])
+            .map_err(|e| AppError::Db(e.to_string()))?;
+    }
+
+    let mut fav_map = load_existing_favorites_map(tx)?;
+    let mut fav_count = 0usize;
+    for fav in &bundle.favorites {
+        let key = (fav.name.clone(), fav.template.clone());
+        if let Some(&existing_id) = fav_map.get(&key) {
+            tx.execute(
+                "UPDATE favorites
+                 SET description = ?1, tags = ?2, shell = ?3, sort_order = ?4
+                 WHERE id = ?5",
+                rusqlite::params![
+                    fav.description,
+                    fav.tags,
+                    fav.shell,
+                    fav.sort_order,
+                    existing_id
+                ],
+            )
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO favorites (name, template, description, tags, shell, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    fav.name,
+                    fav.template,
+                    fav.description,
+                    fav.tags,
+                    fav.shell,
+                    fav.sort_order
+                ],
+            )
+            .map_err(|e| AppError::Db(e.to_string()))?;
+            fav_map.insert(key, tx.last_insert_rowid());
+        }
+        fav_count += 1;
+    }
+
+    let mut dir_map = load_existing_dir_favorites_map(tx)?;
+    let mut dir_count = 0usize;
+    for df in &bundle.dir_favorites {
+        let key = normalize_path_key(&df.path);
+        if let Some(&existing_id) = dir_map.get(&key) {
+            tx.execute(
+                "UPDATE dir_favorites SET name = ?1, sort_order = ?2 WHERE id = ?3",
+                rusqlite::params![df.name, df.sort_order, existing_id],
+            )
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        } else {
+            let created_at = if df.created_at > 0 { df.created_at } else { now_ms };
+            tx.execute(
+                "INSERT INTO dir_favorites (name, path, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![df.name, df.path, df.sort_order, created_at],
+            )
+            .map_err(|e| AppError::Db(e.to_string()))?;
+            dir_map.insert(key, tx.last_insert_rowid());
+        }
+        dir_count += 1;
+    }
+
+    let mut layout_count = 0usize;
+    for layout in &bundle.layouts {
+        let updated_at = if layout.updated_at > 0 {
+            layout.updated_at
+        } else {
+            now_ms
+        };
+        tx.execute(
+            "INSERT INTO layouts (name, json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET
+               json = excluded.json,
+               updated_at = excluded.updated_at",
+            rusqlite::params![layout.name, layout.json, updated_at],
+        )
+        .map_err(|e| AppError::Db(e.to_string()))?;
+        layout_count += 1;
+    }
+
+    let mut ssh_map = load_existing_ssh_map(tx)?;
+    let mut ssh_count = 0usize;
+    for host in &bundle.ssh_hosts {
+        let key = (host.name.to_lowercase(), host.host.to_lowercase(), host.port);
+        if let Some(&existing_id) = ssh_map.get(&key) {
+            tx.execute(
+                "UPDATE ssh_hosts
+                 SET name = ?1, host = ?2, port = ?3, user = ?4,
+                     identity_file = ?5, proxy_jump = ?6, extra_args = ?7,
+                     group_name = ?8, tags = ?9, notes = ?10, sort_order = ?11
+                 WHERE id = ?12",
+                rusqlite::params![
+                    host.name,
+                    host.host,
+                    i64::from(host.port),
+                    host.user,
+                    host.identity_file,
+                    host.proxy_jump,
+                    host.extra_args,
+                    host.group_name,
+                    host.tags,
+                    host.notes,
+                    host.sort_order,
+                    existing_id
+                ],
+            )
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        } else {
+            tx.execute(
+                "INSERT INTO ssh_hosts
+                 (name, host, port, user, identity_file, proxy_jump, extra_args,
+                  group_name, tags, notes, last_connected_at, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    host.name,
+                    host.host,
+                    i64::from(host.port),
+                    host.user,
+                    host.identity_file,
+                    host.proxy_jump,
+                    host.extra_args,
+                    host.group_name,
+                    host.tags,
+                    host.notes,
+                    host.last_connected_at,
+                    host.sort_order
+                ],
+            )
+            .map_err(|e| AppError::Db(e.to_string()))?;
+            ssh_map.insert(key, tx.last_insert_rowid());
+        }
+        ssh_count += 1;
+    }
+
+    Ok(BackupImportReport {
+        config_applied: true,
+        favorites_count: fav_count,
+        dir_favorites_count: dir_count,
+        layouts_count: layout_count,
+        ssh_hosts_count: ssh_count,
+        hotkey_warning: None,
+    })
+}
+
+/// Applies DB import inside a transaction and runs `on_before_commit` (e.g. writing
+/// `config.toml`) before committing so any config-write error rolls back SQLite atomically.
+/// Lock order is strictly `db` mutex -> `on_before_commit` (`config_manager.write_lock`).
+pub fn apply_db_import_with_commit_hook<F>(
+    db: &Db,
+    bundle: &BackupBundle,
+    mode: BackupImportMode,
+    now_ms: i64,
+    on_before_commit: F,
+) -> AppResult<BackupImportReport>
+where
+    F: FnOnce() -> AppResult<()>,
+{
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        let report = apply_db_import_tx(&tx, bundle, mode, now_ms)?;
+        on_before_commit()?;
+        tx.commit().map_err(|e| AppError::Db(e.to_string()))?;
+        Ok(report)
+    })
+}
+
 pub fn apply_db_import(
     db: &Db,
     bundle: &BackupBundle,
     mode: BackupImportMode,
     now_ms: i64,
 ) -> AppResult<BackupImportReport> {
-    db.with_conn(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Db(e.to_string()))?;
-
-        if mode == BackupImportMode::Replace {
-            tx.execute("DELETE FROM favorites", [])
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            tx.execute("DELETE FROM dir_favorites", [])
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            tx.execute("DELETE FROM layouts WHERE name != ?1", [LAST_SESSION_KEY])
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            tx.execute("DELETE FROM ssh_hosts", [])
-                .map_err(|e| AppError::Db(e.to_string()))?;
-        }
-
-        let mut fav_map = load_existing_favorites_map(&tx)?;
-        let mut fav_count = 0usize;
-        for fav in &bundle.favorites {
-            let key = (fav.name.clone(), fav.template.clone());
-            if let Some(&existing_id) = fav_map.get(&key) {
-                tx.execute(
-                    "UPDATE favorites
-                     SET description = ?1, tags = ?2, shell = ?3, sort_order = ?4
-                     WHERE id = ?5",
-                    rusqlite::params![
-                        fav.description,
-                        fav.tags,
-                        fav.shell,
-                        fav.sort_order,
-                        existing_id
-                    ],
-                )
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            } else {
-                tx.execute(
-                    "INSERT INTO favorites (name, template, description, tags, shell, sort_order)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![
-                        fav.name,
-                        fav.template,
-                        fav.description,
-                        fav.tags,
-                        fav.shell,
-                        fav.sort_order
-                    ],
-                )
-                .map_err(|e| AppError::Db(e.to_string()))?;
-                fav_map.insert(key, tx.last_insert_rowid());
-            }
-            fav_count += 1;
-        }
-
-        let mut dir_map = load_existing_dir_favorites_map(&tx)?;
-        let mut dir_count = 0usize;
-        for df in &bundle.dir_favorites {
-            let key = normalize_path_key(&df.path);
-            if let Some(&existing_id) = dir_map.get(&key) {
-                tx.execute(
-                    "UPDATE dir_favorites SET name = ?1, sort_order = ?2 WHERE id = ?3",
-                    rusqlite::params![df.name, df.sort_order, existing_id],
-                )
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            } else {
-                let created_at = if df.created_at > 0 { df.created_at } else { now_ms };
-                tx.execute(
-                    "INSERT INTO dir_favorites (name, path, sort_order, created_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![df.name, df.path, df.sort_order, created_at],
-                )
-                .map_err(|e| AppError::Db(e.to_string()))?;
-                dir_map.insert(key, tx.last_insert_rowid());
-            }
-            dir_count += 1;
-        }
-
-        let mut layout_count = 0usize;
-        for layout in &bundle.layouts {
-            let updated_at = if layout.updated_at > 0 {
-                layout.updated_at
-            } else {
-                now_ms
-            };
-            tx.execute(
-                "INSERT INTO layouts (name, json, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(name) DO UPDATE SET
-                   json = excluded.json,
-                   updated_at = excluded.updated_at",
-                rusqlite::params![layout.name, layout.json, updated_at],
-            )
-            .map_err(|e| AppError::Db(e.to_string()))?;
-            layout_count += 1;
-        }
-
-        let mut ssh_map = load_existing_ssh_map(&tx)?;
-        let mut ssh_count = 0usize;
-        for host in &bundle.ssh_hosts {
-            let key = (host.name.to_lowercase(), host.host.to_lowercase(), host.port);
-            if let Some(&existing_id) = ssh_map.get(&key) {
-                tx.execute(
-                    "UPDATE ssh_hosts
-                     SET name = ?1, host = ?2, port = ?3, user = ?4,
-                         identity_file = ?5, proxy_jump = ?6, extra_args = ?7,
-                         group_name = ?8, tags = ?9, notes = ?10, sort_order = ?11
-                     WHERE id = ?12",
-                    rusqlite::params![
-                        host.name,
-                        host.host,
-                        i64::from(host.port),
-                        host.user,
-                        host.identity_file,
-                        host.proxy_jump,
-                        host.extra_args,
-                        host.group_name,
-                        host.tags,
-                        host.notes,
-                        host.sort_order,
-                        existing_id
-                    ],
-                )
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            } else {
-                tx.execute(
-                    "INSERT INTO ssh_hosts
-                     (name, host, port, user, identity_file, proxy_jump, extra_args,
-                      group_name, tags, notes, last_connected_at, sort_order)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    rusqlite::params![
-                        host.name,
-                        host.host,
-                        i64::from(host.port),
-                        host.user,
-                        host.identity_file,
-                        host.proxy_jump,
-                        host.extra_args,
-                        host.group_name,
-                        host.tags,
-                        host.notes,
-                        host.last_connected_at,
-                        host.sort_order
-                    ],
-                )
-                .map_err(|e| AppError::Db(e.to_string()))?;
-                ssh_map.insert(key, tx.last_insert_rowid());
-            }
-            ssh_count += 1;
-        }
-
-        tx.commit().map_err(|e| AppError::Db(e.to_string()))?;
-
-        Ok(BackupImportReport {
-            config_applied: true,
-            favorites_count: fav_count,
-            dir_favorites_count: dir_count,
-            layouts_count: layout_count,
-            ssh_hosts_count: ssh_count,
-            hotkey_warning: None,
-        })
-    })
+    apply_db_import_with_commit_hook(db, bundle, mode, now_ms, || Ok(()))
 }
 
 #[cfg(test)]
@@ -650,8 +656,40 @@ mod tests {
         });
         assert!(prepare_and_validate_backup(
             &serde_json::to_string(&bad_ssh).unwrap(),
-            local_profiles
+            local_profiles.clone()
         )
         .is_err());
+
+        // UNC dir favorite must be rejected.
+        let mut bad_dir: BackupBundle = serde_json::from_str(&base_json).unwrap();
+        bad_dir.dir_favorites.push(DirFavorite {
+            id: None,
+            name: "SMB".to_string(),
+            path: r"\\evil\share\dir".to_string(),
+            sort_order: 0,
+            created_at: 1,
+        });
+        assert!(prepare_and_validate_backup(
+            &serde_json::to_string(&bad_dir).unwrap(),
+            local_profiles.clone()
+        )
+        .is_err());
+
+        // Commit hook error must roll back SQLite transaction atomically.
+        let dst_db = Db::open_in_memory().unwrap();
+        seed_db(&dst_db);
+        let empty_bundle: BackupBundle = serde_json::from_str(&base_json).unwrap();
+        let res = apply_db_import_with_commit_hook(
+            &dst_db,
+            &empty_bundle,
+            BackupImportMode::Replace,
+            999,
+            || Err(AppError::Config("simulated disk full".to_string())),
+        );
+        assert!(res.is_err());
+        assert_eq!(FavoritesStore::new(dst_db.clone()).list().unwrap().len(), 1);
+        assert_eq!(DirFavoritesStore::new(dst_db.clone()).list().unwrap().len(), 1);
+        assert_eq!(SshHostsStore::new(dst_db).list().unwrap().len(), 1);
+        let _ = local_profiles;
     }
 }

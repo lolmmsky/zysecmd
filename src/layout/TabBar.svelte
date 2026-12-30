@@ -161,14 +161,18 @@
     if (!tabsScrollEl) return fromIndex;
     const items = Array.from(tabsScrollEl.querySelectorAll<HTMLElement>('[data-tab-index]'));
     if (items.length === 0) return fromIndex;
+    // Compute insertion slot in 0..items.length, then map back to target index after removal.
+    let slot = items.length;
     for (let i = 0; i < items.length; i += 1) {
       const rect = items[i].getBoundingClientRect();
       const mid = rect.left + rect.width / 2;
       if (clientX < mid) {
-        return i;
+        slot = i;
+        break;
       }
     }
-    return items.length - 1;
+    const target = fromIndex < slot ? slot - 1 : slot;
+    return Math.max(0, Math.min(items.length - 1, target));
   }
 
   function handleTabPointerDown(e: PointerEvent, idx: number, tabId: string) {
@@ -219,10 +223,12 @@
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
     cleanupDragListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
     };
   }
 
@@ -256,10 +262,14 @@
     window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', handleResize);
+    window.addEventListener('blur', handleResize);
+    tabsScrollEl?.addEventListener('scroll', handleResize, { passive: true });
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('blur', handleResize);
+      tabsScrollEl?.removeEventListener('scroll', handleResize);
     };
   });
 
@@ -288,10 +298,14 @@
     window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', handleResize);
+    window.addEventListener('blur', handleResize);
+    tabsScrollEl?.addEventListener('scroll', handleResize, { passive: true });
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('blur', handleResize);
+      tabsScrollEl?.removeEventListener('scroll', handleResize);
     };
   });
 </script>

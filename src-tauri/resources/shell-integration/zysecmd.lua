@@ -46,10 +46,17 @@ local function emit_seq(seq)
     end
 end
 
+local function percent_encode_path(path)
+    local normalized = path:gsub("\\", "/")
+    return (normalized:gsub("([^%w%-%._~/:])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
 local has_run = false
 local announced = false
 
-local pf = clink.promptfilter(1)
+local pf = clink.promptfilter(99)
 function pf:filter(prompt)
     prompt = prompt or ""
     local prefix = ""
@@ -76,7 +83,7 @@ function pf:filter(prompt)
     if type(os.getcwd) == "function" and not prompt:find("]7;", 1, true) then
         local ok, cwd = pcall(os.getcwd)
         if ok and type(cwd) == "string" and #cwd > 0 then
-            prefix = prefix .. ESC .. "]7;file:///" .. cwd .. BEL
+            prefix = prefix .. ESC .. "]7;file:///" .. percent_encode_path(cwd) .. BEL
         end
     end
 

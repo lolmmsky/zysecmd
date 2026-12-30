@@ -102,7 +102,11 @@
       }
     }
 
-    if (!host || host.startsWith('-') || (!host.includes('.') && !user && port === null && host !== 'localhost')) {
+    if (
+      !host ||
+      host.startsWith('-') ||
+      (!host.includes('.') && !host.includes(':') && !user && port === null && host !== 'localhost')
+    ) {
       return null;
     }
     return { host, port, user };

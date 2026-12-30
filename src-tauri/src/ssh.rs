@@ -1,5 +1,5 @@
 use crate::error::{AppError, AppResult};
-use crate::fs_browse::validate_safe_local_path;
+use crate::fs_browse::{resolve_safe_local_path_no_unc, validate_safe_local_path};
 use crate::shell::ShellProfile;
 use crate::store::{validate_ssh_token, SshHost, SshHostsStore};
 use serde::{Deserialize, Serialize};
@@ -58,10 +58,10 @@ struct HostBlock {
     source_file: String,
 }
 
-#[derive(Debug, Default)]
-struct RawParsedConfig {
-    blocks: Vec<HostBlock>,
-    includes: Vec<String>,
+#[derive(Debug)]
+enum ConfigItem {
+    Block(HostBlock),
+    Include(String),
 }
 
 fn is_wildcard_pattern(pattern: &str) -> bool {
@@ -161,8 +161,8 @@ fn split_pattern_tokens(raw: &str) -> Vec<String> {
     tokens
 }
 
-fn parse_raw_ssh_config(content: &str, source_file: &str) -> RawParsedConfig {
-    let mut parsed = RawParsedConfig::default();
+fn parse_raw_ssh_config(content: &str, source_file: &str) -> Vec<ConfigItem> {
+    let mut items = Vec::new();
     let mut current: Option<HostBlock> = None;
 
     for line in content.lines() {
@@ -170,14 +170,19 @@ fn parse_raw_ssh_config(content: &str, source_file: &str) -> RawParsedConfig {
             continue;
         };
 
-        if key == "include" && current.is_none() {
-            parsed.includes.extend(split_pattern_tokens(&value));
+        if key == "include" {
+            if let Some(block) = current.take() {
+                items.push(ConfigItem::Block(block));
+            }
+            for pattern in split_pattern_tokens(&value) {
+                items.push(ConfigItem::Include(pattern));
+            }
             continue;
         }
 
         if key == "host" {
             if let Some(block) = current.take() {
-                parsed.blocks.push(block);
+                items.push(ConfigItem::Block(block));
             }
             let patterns = split_pattern_tokens(&value);
             if !patterns.is_empty() {
@@ -192,15 +197,12 @@ fn parse_raw_ssh_config(content: &str, source_file: &str) -> RawParsedConfig {
 
         if key == "match" {
             if let Some(block) = current.take() {
-                parsed.blocks.push(block);
+                items.push(ConfigItem::Block(block));
             }
             continue;
         }
 
         let Some(block) = current.as_mut() else {
-            if key == "include" {
-                parsed.includes.extend(split_pattern_tokens(&value));
-            }
             continue;
         };
 
@@ -235,18 +237,15 @@ fn parse_raw_ssh_config(content: &str, source_file: &str) -> RawParsedConfig {
                     block.proxy_jump = Some(val.to_string());
                 }
             }
-            "include" => {
-                parsed.includes.extend(split_pattern_tokens(&value));
-            }
             _ => {}
         }
     }
 
     if let Some(block) = current.take() {
-        parsed.blocks.push(block);
+        items.push(ConfigItem::Block(block));
     }
 
-    parsed
+    items
 }
 
 fn block_matches_alias(block: &HostBlock, alias: &str) -> bool {
@@ -328,8 +327,14 @@ fn finalize_entries(blocks: &[HostBlock]) -> Vec<SshConfigEntry> {
 
 /// Parses a single SSH config text (without following `Include` directives).
 pub fn parse_ssh_config_str(content: &str, source_file: &str) -> Vec<SshConfigEntry> {
-    let raw = parse_raw_ssh_config(content, source_file);
-    finalize_entries(&raw.blocks)
+    let blocks: Vec<HostBlock> = parse_raw_ssh_config(content, source_file)
+        .into_iter()
+        .filter_map(|item| match item {
+            ConfigItem::Block(b) => Some(b),
+            ConfigItem::Include(_) => None,
+        })
+        .collect();
+    finalize_entries(&blocks)
 }
 
 fn expand_include_paths(
@@ -358,22 +363,26 @@ fn expand_include_paths(
         return Vec::new();
     };
     if !file_name.contains('*') && !file_name.contains('?') {
-        if expanded.is_file() {
-            return vec![expanded];
+        if let Some(safe_file) = resolve_safe_local_path_no_unc(&expanded, 8) {
+            if safe_file.is_file() {
+                return vec![safe_file];
+            }
         }
         return Vec::new();
     }
 
-    let Some(parent) = expanded.parent() else {
+    let Some(parent) = expanded.parent().and_then(|p| resolve_safe_local_path_no_unc(p, 8)) else {
         return Vec::new();
     };
-    let Ok(read_dir) = fs::read_dir(parent) else {
+    let Ok(read_dir) = fs::read_dir(&parent) else {
         return Vec::new();
     };
     let mut matches = Vec::new();
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let Some(safe_path) = resolve_safe_local_path_no_unc(&entry.path(), 8) else {
+            continue;
+        };
+        if !safe_path.is_file() {
             continue;
         }
         let name = entry.file_name();
@@ -381,7 +390,7 @@ fn expand_include_paths(
             continue;
         };
         if glob_match_simple(file_name, name_str) {
-            matches.push(path);
+            matches.push(safe_path);
         }
     }
     matches.sort();
@@ -399,25 +408,20 @@ fn collect_config_blocks(
     if depth > MAX_INCLUDE_DEPTH {
         return;
     }
-    let Some(path_str) = file_path.to_str() else {
+    let Some(safe_file) = resolve_safe_local_path_no_unc(file_path, 8) else {
         return;
     };
-    let check_str = match path_str.strip_prefix(r"\\?\") {
-        Some(rest) if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' => rest,
-        Some(_) => return,
-        None => path_str,
-    };
-    if validate_safe_local_path(check_str).is_err() {
+    let Some(path_str) = safe_file.to_str() else {
         return;
-    }
-    let canonical = match fs::canonicalize(file_path) {
+    };
+    let canonical = match fs::canonicalize(&safe_file) {
         Ok(c) => c,
         Err(_) => return,
     };
     if !visited.insert(canonical) {
         return;
     }
-    let Ok(content) = fs::read_to_string(file_path) else {
+    let Ok(content) = fs::read_to_string(&safe_file) else {
         return;
     };
 
@@ -425,14 +429,25 @@ fn collect_config_blocks(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path_str.to_string());
-    let raw = parse_raw_ssh_config(&content, &source_label);
+    let items = parse_raw_ssh_config(&content, &source_label);
 
-    for include in &raw.includes {
-        for inc_path in expand_include_paths(include, ssh_dir, home_dir) {
-            collect_config_blocks(&inc_path, ssh_dir, home_dir, depth + 1, visited, out_blocks);
+    for item in items {
+        match item {
+            ConfigItem::Block(block) => out_blocks.push(block),
+            ConfigItem::Include(include) => {
+                for inc_path in expand_include_paths(&include, ssh_dir, home_dir) {
+                    collect_config_blocks(
+                        &inc_path,
+                        ssh_dir,
+                        home_dir,
+                        depth + 1,
+                        visited,
+                        out_blocks,
+                    );
+                }
+            }
         }
     }
-    out_blocks.extend(raw.blocks);
 }
 
 pub fn load_ssh_config_from_dir(ssh_dir: &Path) -> Vec<SshConfigEntry> {
@@ -541,15 +556,63 @@ pub fn split_extra_args(raw: &str) -> AppResult<Vec<String>> {
     Ok(args)
 }
 
-const BLOCKED_SSH_OPTIONS: &[&str] = &[
-    "proxycommand",
-    "localcommand",
-    "permitlocalcommand",
-    "knownhostscommand",
-    "remotecommand",
-    "include",
-    "match",
+/// Strict allowlist of safe OpenSSH `-o` configuration option keys.
+/// Excludes command-execution, DLL-loading, socket-hijack, and config-redirect directives.
+const ALLOWED_SSH_OPTIONS: &[&str] = &[
+    "addressfamily",
+    "batchmode",
+    "bindaddress",
+    "bindinterface",
+    "canonicalizehostname",
+    "ciphers",
+    "clearallforwardings",
+    "compression",
+    "connectionattempts",
+    "connecttimeout",
+    "controlmaster",
+    "controlpersist",
+    "enablesshkeysign",
+    "escapechar",
+    "exitonforwardfailure",
+    "fingerprinthash",
+    "forwardagent",
+    "forwardx11",
+    "forwardx11timeout",
+    "forwardx11trusted",
+    "gatewayports",
+    "hashknownhosts",
+    "hostbasedauthentication",
+    "hostkeyalgorithms",
+    "identitiesonly",
+    "ipqos",
+    "kbdinteractiveauthentication",
+    "kexalgorithms",
+    "loglevel",
+    "macs",
+    "nohostauthenticationforlocalhost",
+    "numberofpasswordprompts",
+    "passwordauthentication",
+    "preferredauthentications",
+    "pubkeyacceptedalgorithms",
+    "pubkeyauthentication",
+    "requesttty",
+    "sendenv",
+    "serveralivecountmax",
+    "serveraliveinterval",
+    "setenv",
+    "stricthostkeychecking",
+    "tcpkeepalive",
+    "tunnel",
+    "tunneldevice",
+    "updatehostkeys",
+    "verifyhostkeydns",
+    "visualhostkey",
 ];
+
+/// OpenSSH short flags that take no argument (safe subset).
+const SAFE_SHORT_FLAGS_NO_ARG: &[char] = &['4', '6', 'A', 'a', 'C', 'g', 'K', 'k', 'N', 'n', 'q', 's', 'T', 't', 'v', 'X', 'x', 'Y', 'y'];
+/// OpenSSH short flags that take an argument (safe subset, validated individually where needed).
+const SAFE_SHORT_FLAGS_WITH_ARG: &[char] = &['B', 'b', 'c', 'D', 'e', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'W', 'w'];
 
 fn extract_ssh_option_key(spec: &str) -> &str {
     let trimmed = spec.trim();
@@ -559,36 +622,76 @@ fn extract_ssh_option_key(spec: &str) -> &str {
     &trimmed[..end]
 }
 
+fn validate_ssh_option_spec(spec: &str) -> AppResult<()> {
+    let key = extract_ssh_option_key(spec).to_ascii_lowercase();
+    if key.is_empty() || !ALLOWED_SSH_OPTIONS.contains(&key.as_str()) {
+        return Err(AppError::InvalidInput(format!(
+            "附加参数不允许使用 SSH 选项：{key}"
+        )));
+    }
+    Ok(())
+}
+
+/// `getopt`-aware validator for user-provided SSH `extra_args`:
+/// - Walks bundled short flags character-by-character (blocks `-voProxyCommand=...`, `-4o...`, `-vF...`).
+/// - Tracks option-argument consumption so `-l -- -oProxyCommand=...` cannot prematurely end validation.
+/// - Blocks `--`, positional arguments, `-F`, `-I`, `-E`, `-S`, and any `-o` key outside `ALLOWED_SSH_OPTIONS`.
+/// - Validates `-i` via `validate_safe_local_path` and `-J` via `validate_ssh_token`.
 fn validate_ssh_extra_args(args: &[String]) -> AppResult<()> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--" {
-            break;
-        }
-        if arg == "-F" || arg.starts_with("-F") {
             return Err(AppError::InvalidInput(
-                "附加参数不允许使用 -F 指定自定义配置文件".to_string(),
+                "附加参数不允许包含 '--'".to_string(),
             ));
         }
-        if arg == "-o" {
-            if let Some(spec) = args.get(i + 1) {
-                let key = extract_ssh_option_key(spec).to_ascii_lowercase();
-                if BLOCKED_SSH_OPTIONS.contains(&key.as_str()) {
-                    return Err(AppError::InvalidInput(format!(
-                        "附加参数不允许使用危险 SSH 选项：{key}"
-                    )));
-                }
-                i += 2;
+        if !arg.starts_with('-') || arg == "-" {
+            return Err(AppError::InvalidInput(format!(
+                "附加参数不允许包含位置参数：{arg}"
+            )));
+        }
+        if arg.starts_with("--") {
+            return Err(AppError::InvalidInput(format!(
+                "附加参数不支持长选项：{arg}"
+            )));
+        }
+
+        let chars: Vec<char> = arg[1..].chars().collect();
+        let mut ci = 0;
+        while ci < chars.len() {
+            let flag = chars[ci];
+            if SAFE_SHORT_FLAGS_NO_ARG.contains(&flag) {
+                ci += 1;
                 continue;
             }
-        } else if let Some(rest) = arg.strip_prefix("-o") {
-            let key = extract_ssh_option_key(rest).to_ascii_lowercase();
-            if BLOCKED_SSH_OPTIONS.contains(&key.as_str()) {
+            if !SAFE_SHORT_FLAGS_WITH_ARG.contains(&flag) {
                 return Err(AppError::InvalidInput(format!(
-                    "附加参数不允许使用危险 SSH 选项：{key}"
+                    "附加参数不允许使用选项：-{flag}"
                 )));
             }
+
+            let remainder: String = chars[ci + 1..].iter().collect();
+            let value = if !remainder.is_empty() {
+                remainder
+            } else {
+                i += 1;
+                args.get(i).cloned().ok_or_else(|| {
+                    AppError::InvalidInput(format!("附加参数 -{flag} 缺少值"))
+                })?
+            };
+
+            match flag {
+                'o' => validate_ssh_option_spec(&value)?,
+                'i' => {
+                    validate_safe_local_path(&value)?;
+                }
+                'J' => {
+                    validate_ssh_token(&value, "跳板机")?;
+                }
+                _ => {}
+            }
+            break;
         }
         i += 1;
     }
@@ -810,6 +913,19 @@ Host *
         assert!(split_extra_args("-o Match=all").is_err());
         assert!(split_extra_args("-F /tmp/evil").is_err());
         assert!(split_extra_args("-F/tmp/evil").is_err());
+        assert!(split_extra_args("-voProxyCommand=calc.exe").is_err());
+        assert!(split_extra_args("-4oProxyCommand=calc.exe").is_err());
+        assert!(split_extra_args("-vo ProxyCommand=calc.exe").is_err());
+        assert!(split_extra_args("-vF/tmp/evil.conf").is_err());
+        assert!(split_extra_args("-l -- -oProxyCommand=calc.exe").is_err());
+        assert!(split_extra_args("-I evil.dll").is_err());
+        assert!(split_extra_args("-o PKCS11Provider=evil.dll").is_err());
+        assert!(split_extra_args("-o SecurityKeyProvider=evil.dll").is_err());
+        assert!(split_extra_args("-E /tmp/log").is_err());
+        assert!(split_extra_args("-S \\\\evil\\share\\sock").is_err());
+        assert!(split_extra_args("-i \\\\evil\\share\\key").is_err());
+        assert!(split_extra_args("extra-positional-host").is_err());
+        assert!(split_extra_args("-- -oProxyCommand=calc").is_err());
         assert!(split_extra_args("-L 8080:127.0.0.1:80 -A -o ServerAliveInterval=30").is_ok());
     }
 

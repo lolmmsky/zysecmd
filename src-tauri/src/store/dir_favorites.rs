@@ -19,7 +19,7 @@ pub struct DirFavoritesStore {
     db: Db,
 }
 
-fn clean_favorite_path(raw: &str) -> AppResult<String> {
+pub(crate) fn clean_favorite_path(raw: &str) -> AppResult<String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(AppError::InvalidInput("目录路径包含非法控制字符".to_string()));
     }
@@ -44,7 +44,7 @@ fn clean_favorite_path(raw: &str) -> AppResult<String> {
     Ok(s)
 }
 
-fn derive_dir_name(cleaned_path: &str) -> String {
+pub(crate) fn derive_dir_name(cleaned_path: &str) -> String {
     let trimmed = cleaned_path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return cleaned_path.to_string();
