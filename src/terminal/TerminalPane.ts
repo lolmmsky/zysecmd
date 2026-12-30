@@ -12,11 +12,14 @@ import {
   onCommandStart,
   onCwd,
   onPtyExit,
+  openExternal,
   ptyKill,
   ptyResize,
   ptySpawn,
   ptyWrite,
+  type CursorStyle,
 } from '../ipc';
+import { BUILTIN_THEMES, type TerminalTheme } from '../settings/themes';
 import { BlockTracker, formatDuration, type BlockRecord } from './blocks';
 import { CmdLineCapture } from './cmdCapture';
 
@@ -101,17 +104,52 @@ function clampRows(rows: number): number {
   return Math.min(MAX_PTY_DIM, Math.max(1, rows));
 }
 
+export interface AppearanceOptions {
+  theme: TerminalTheme;
+  fontFamily: string;
+  fontSize: number;
+  lineHeight: number;
+  cursorStyle: CursorStyle;
+}
+
 export interface TerminalPaneOptions {
   profile: string;
   isCmdShell?: boolean;
   cwd?: string | null;
   hostEl?: HTMLElement;
   autoFocus?: boolean;
+  appearance?: AppearanceOptions;
   onWarning?: (warning: string) => void;
   onExit?: (exitCode: number | null) => void;
   onCwd?: (cwd: string) => void;
   onCommandFinished?: (info: CommandFinishedInfo) => void;
   shouldClaimKey?: (event: KeyboardEvent) => boolean;
+}
+
+function toXtermTheme(theme: TerminalTheme) {
+  return {
+    background: theme.background,
+    foreground: theme.foreground,
+    cursor: theme.cursor,
+    cursorAccent: theme.background,
+    selectionBackground: theme.selectionBackground,
+    black: theme.black,
+    red: theme.red,
+    green: theme.green,
+    yellow: theme.yellow,
+    blue: theme.blue,
+    magenta: theme.magenta,
+    cyan: theme.cyan,
+    white: theme.white,
+    brightBlack: theme.brightBlack,
+    brightRed: theme.brightRed,
+    brightGreen: theme.brightGreen,
+    brightYellow: theme.brightYellow,
+    brightBlue: theme.brightBlue,
+    brightMagenta: theme.brightMagenta,
+    brightCyan: theme.brightCyan,
+    brightWhite: theme.brightWhite,
+  };
 }
 
 export class TerminalPane {
@@ -158,6 +196,8 @@ export class TerminalPane {
   private opened = false;
   private mountPromise: Promise<void> | null = null;
   private disposed = false;
+  private blockBadgeBg = BUILTIN_THEMES['zyse-dark'].background;
+  private blockFontFamily = 'Cascadia Mono, Sarasa Mono SC, Consolas, monospace';
 
   constructor(options: TerminalPaneOptions) {
     this.options = options;
@@ -192,42 +232,31 @@ export class TerminalPane {
       this.hostEl = el;
     }
 
+    const initialTheme = options.appearance?.theme ?? BUILTIN_THEMES['zyse-dark'];
+    const initialFontFamily =
+      options.appearance?.fontFamily ?? 'Cascadia Mono, Sarasa Mono SC, Consolas, monospace';
+    this.blockBadgeBg = initialTheme.background;
+    this.blockFontFamily = initialFontFamily;
+
     this.term = new Terminal({
       allowProposedApi: true,
       scrollback: 10000,
-      cursorStyle: 'bar',
+      cursorStyle: options.appearance?.cursorStyle ?? 'bar',
       cursorBlink: true,
-      fontFamily: 'Cascadia Mono, Sarasa Mono SC, Consolas, monospace',
-      fontSize: 14,
-      lineHeight: 1.2,
-      theme: {
-        background: '#0F172A',
-        foreground: '#E2E8F0',
-        cursor: '#2DD4BF',
-        cursorAccent: '#0F172A',
-        selectionBackground: 'rgba(56, 189, 248, 0.3)',
-        black: '#0F172A',
-        red: '#F87171',
-        green: '#4ADE80',
-        yellow: '#FBBF24',
-        blue: '#38BDF8',
-        magenta: '#C084FC',
-        cyan: '#2DD4BF',
-        white: '#E2E8F0',
-        brightBlack: '#475569',
-        brightRed: '#FCA5A5',
-        brightGreen: '#86EFAC',
-        brightYellow: '#FDE68A',
-        brightBlue: '#7DD3FC',
-        brightMagenta: '#D8B4FE',
-        brightCyan: '#5EEAD4',
-        brightWhite: '#F8FAFC',
-      },
+      fontFamily: initialFontFamily,
+      fontSize: options.appearance?.fontSize ?? 14,
+      lineHeight: options.appearance?.lineHeight ?? 1.2,
+      theme: toXtermTheme(initialTheme),
     });
 
     this.fitAddon = new FitAddon();
     const unicode11Addon = new Unicode11Addon();
-    const webLinksAddon = new WebLinksAddon();
+    const webLinksAddon = new WebLinksAddon((event, uri) => {
+      if (this.disposed || !event.ctrlKey) return;
+      void openExternal(uri).catch((err) => {
+        console.warn('Blocked or failed external link:', uri, err);
+      });
+    });
     this.searchAddon = new SearchAddon();
 
     this.term.loadAddon(this.fitAddon);
@@ -587,6 +616,27 @@ export class TerminalPane {
 
   isCmd(): boolean {
     return this.isCmdShell;
+  }
+
+  applyAppearance(opts: AppearanceOptions): void {
+    if (this.disposed) return;
+    this.term.options.theme = toXtermTheme(opts.theme);
+    this.term.options.fontFamily = opts.fontFamily;
+    this.term.options.fontSize = opts.fontSize;
+    this.term.options.lineHeight = opts.lineHeight;
+    this.term.options.cursorStyle = opts.cursorStyle;
+    this.blockBadgeBg = opts.theme.background;
+    this.blockFontFamily = opts.fontFamily;
+    for (const visual of this.blockVisuals.values()) {
+      if (visual.badgeEl) {
+        visual.badgeEl.style.backgroundColor = this.blockBadgeBg;
+        visual.badgeEl.style.fontFamily = this.blockFontFamily;
+      }
+    }
+    this.syncSize();
+    if (this.opened && this.term.rows > 0) {
+      this.term.refresh(0, Math.max(0, this.term.rows - 1));
+    }
   }
 
   sendInput(text: string): boolean {
@@ -1036,10 +1086,10 @@ export class TerminalPane {
       pill.style.pointerEvents = 'none';
       pill.style.padding = '0 6px';
       pill.style.borderRadius = '3px';
-      pill.style.backgroundColor = '#0F172A';
+      pill.style.backgroundColor = this.blockBadgeBg;
       pill.style.fontSize = '11px';
       pill.style.lineHeight = '1.35';
-      pill.style.fontFamily = "'Cascadia Mono', 'Sarasa Mono SC', Consolas, monospace";
+      pill.style.fontFamily = this.blockFontFamily;
       pill.style.opacity = '0.95';
       el.appendChild(pill);
       visual.badgeEl = pill;

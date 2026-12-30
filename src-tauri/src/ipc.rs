@@ -1,3 +1,7 @@
+use crate::config::{
+    apply_config_to_handles, emit_config_changed, validate_config, AppConfig, AppStateHandles,
+    ConfigManager,
+};
 use crate::error::{AppError, AppResult};
 use crate::pty::manager::{PtyManager, SpawnResult};
 use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEvent};
@@ -10,6 +14,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -23,7 +28,7 @@ pub struct WindowBootstrap {
 
 pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
-    pub profiles: RwLock<Vec<ShellProfile>>,
+    pub profiles: Arc<RwLock<Vec<ShellProfile>>>,
     pub data_dir: PathBuf,
     pub window_bootstrap: Mutex<HashMap<String, WindowBootstrap>>,
     pub history_store: HistoryStore,
@@ -31,6 +36,18 @@ pub struct AppState {
     pub favorites_store: FavoritesStore,
     pub layouts_store: LayoutsStore,
     pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
+    pub capture_from_shell: Arc<AtomicBool>,
+    pub config_manager: Arc<ConfigManager>,
+}
+
+impl AppState {
+    pub fn handles(&self) -> AppStateHandles {
+        AppStateHandles {
+            profiles: Arc::clone(&self.profiles),
+            privacy_filter: Arc::clone(&self.privacy_filter),
+            capture_from_shell: Arc::clone(&self.capture_from_shell),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,8 +113,15 @@ pub fn pty_spawn(
     let history_store = state.history_store.clone();
     let dir_store = state.dir_store.clone();
     let privacy_filter = Arc::clone(&state.privacy_filter);
+    let capture_from_shell = Arc::clone(&state.capture_from_shell);
     let event_sink: EventSink = Arc::new(move |ctx: SessionEventCtx| {
-        persist_shell_event(&history_store, &dir_store, &privacy_filter, &ctx);
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &privacy_filter,
+            capture_from_shell.load(Ordering::Relaxed),
+            &ctx,
+        );
         emit_shell_event(&app, &privacy_filter, ctx);
     });
 
@@ -152,6 +176,9 @@ pub fn history_record_best_effort(
     cwd: Option<String>,
     shell: String,
 ) -> AppResult<()> {
+    if !state.capture_from_shell.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let filter = state.privacy_filter.read();
     let _ = state.history_store.record_run(
         &command,
@@ -230,6 +257,34 @@ pub fn layout_delete(state: State<'_, AppState>, name: String) -> AppResult<()> 
 }
 
 #[tauri::command]
+pub fn config_get(state: State<'_, AppState>) -> AppConfig {
+    state.config_manager.get()
+}
+
+#[tauri::command]
+pub fn config_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AppConfig,
+) -> AppResult<AppConfig> {
+    let filter = validate_config(&config)?;
+    let saved = state.config_manager.update(config)?;
+    apply_config_to_handles(&saved, filter, &state.handles());
+    emit_config_changed(&app, &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn config_open_file(state: State<'_, AppState>) -> AppResult<()> {
+    open::that_detached(state.config_manager.path()).map_err(AppError::Io)
+}
+
+#[tauri::command]
+pub fn open_external(target: String) -> AppResult<()> {
+    crate::config::open_external(&target)
+}
+
+#[tauri::command]
 pub fn window_take_bootstrap(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -302,6 +357,7 @@ fn persist_shell_event(
     history_store: &HistoryStore,
     dir_store: &DirStore,
     privacy_filter: &RwLock<PrivacyFilter>,
+    capture_from_shell: bool,
     ctx: &SessionEventCtx,
 ) {
     match &ctx.event {
@@ -314,7 +370,7 @@ fn persist_shell_event(
             exit_code,
             duration_ms,
             command: Some(cmd),
-        } if ctx.shell_kind != ShellKind::Cmd => {
+        } if capture_from_shell && ctx.shell_kind != ShellKind::Cmd => {
             let started_at = now_unix_ms().saturating_sub(duration_ms.unwrap_or(0).max(0));
             let filter = privacy_filter.read();
             if let Err(err) = history_store.record_run(
@@ -433,6 +489,7 @@ mod tests {
             &history_store,
             &dir_store,
             &filter,
+            true,
             &make_ctx(
                 ShellKind::Cmd,
                 "cmd",
@@ -449,11 +506,34 @@ mod tests {
             .expect("search history")
             .is_empty());
 
+        // When capture_from_shell is false, non-cmd CommandEnd must also be skipped.
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &filter,
+            false,
+            &make_ctx(
+                ShellKind::PowerShell,
+                "pwsh",
+                Some("L:\\aisoft\\rustcmd"),
+                ShellLifecycleEvent::CommandEnd {
+                    exit_code: Some(0),
+                    duration_ms: Some(100),
+                    command: Some("git status".to_string()),
+                },
+            ),
+        );
+        assert!(history_store
+            .search("", None, 10)
+            .expect("search history")
+            .is_empty());
+
         // Non-cmd CommandEnd persists normal commands and filters private ones.
         persist_shell_event(
             &history_store,
             &dir_store,
             &filter,
+            true,
             &make_ctx(
                 ShellKind::PowerShell,
                 "pwsh",
@@ -469,6 +549,7 @@ mod tests {
             &history_store,
             &dir_store,
             &filter,
+            true,
             &make_ctx(
                 ShellKind::PowerShell,
                 "pwsh",
@@ -484,6 +565,7 @@ mod tests {
             &history_store,
             &dir_store,
             &filter,
+            true,
             &make_ctx(
                 ShellKind::Bash,
                 "git-bash",
@@ -508,6 +590,7 @@ mod tests {
             &history_store,
             &dir_store,
             &filter,
+            true,
             &make_ctx(
                 ShellKind::Cmd,
                 "cmd",

@@ -12,6 +12,8 @@
   --danger: #ef4444;
   --font-ui: 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-mono: 'Cascadia Mono', 'Sarasa Mono SC', Consolas, monospace;
+  --terminal-bg: #0f172a;
+  --terminal-opacity: 1;
 }
 
 *,
@@ -40,5 +42,5 @@ body,
 }
 
 .xterm-viewport {
-  background-color: var(--bg) !important;
+  background-color: var(--terminal-bg, var(--bg)) !important;
 }

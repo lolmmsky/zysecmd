@@ -7,14 +7,18 @@
   } from '@tauri-apps/plugin-notification';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import {
+    configGet,
     historyRecordBestEffort,
     layoutLoad,
     layoutSave,
+    onConfigChanged,
     profilesList,
     ptyHasChildProcess,
     windowNew,
     windowTakeBootstrap,
+    type AppConfig,
     type Favorite,
+    type RestoreSessionMode,
     type ShellProfile,
     type WindowBootstrap,
   } from './ipc';
@@ -47,14 +51,23 @@
     type SplitDir,
     type TabState,
   } from './layout/tree';
+  import Settings from './settings/Settings.svelte';
+  import {
+    applyThemeCssVars,
+    BUILTIN_THEMES,
+    resolveTheme,
+    type TerminalTheme,
+  } from './settings/themes';
   import { formatDuration, shouldNotify } from './terminal/blocks';
-  import { TerminalPane, type CommandFinishedInfo } from './terminal/TerminalPane';
+  import {
+    TerminalPane,
+    type AppearanceOptions,
+    type CommandFinishedInfo,
+  } from './terminal/TerminalPane';
 
   type PendingClose =
     | { kind: 'pane'; tabId: string; leafId: string }
     | { kind: 'tab'; tabId: string };
-
-  type RestoreSessionMode = 'always' | 'ask' | 'never';
 
   interface SerializedWindowLayout {
     version: 1;
@@ -71,6 +84,7 @@
     'history_search',
     'dir_jump',
     'favorites',
+    'open_settings',
   ]);
 
   const HANDLED_ACTIONS = new Set([
@@ -108,14 +122,19 @@
     'history_search',
     'dir_jump',
     'favorites',
+    'open_settings',
   ]);
 
+  let appConfig = $state<AppConfig | null>(null);
+  let detectedProfiles: ShellProfile[] = [];
+  let currentTheme = $state<TerminalTheme>(BUILTIN_THEMES['zyse-dark']);
   let profiles = $state<ShellProfile[]>([]);
   let tabs = $state<TabState[]>([]);
   let activeTabId = $state('');
   let showStatusBar = $state(true);
   let notifyAfterSecs = $state(10);
   let restoreSessionMode = $state<RestoreSessionMode>('always');
+  let confirmCloseRunning = $state(true);
   let pendingRestoreLayout = $state<SerializedWindowLayout | null>(null);
   let bootComplete = $state(false);
   let warning = $state<string | null>(null);
@@ -134,6 +153,8 @@
   let dirJumpOpen = $state(false);
   let favoritesOpen = $state(false);
   let favoritesRef = $state<ReturnType<typeof Favorites> | undefined>();
+  let settingsOpen = $state(false);
+  let settingsRef = $state<ReturnType<typeof Settings> | undefined>();
 
   let pendingClose = $state<PendingClose | null>(null);
 
@@ -169,7 +190,42 @@
     return `${prefix}-${nextIdCounter}`;
   }
 
+  function getCurrentAppearance(): AppearanceOptions {
+    const ap = appConfig?.appearance;
+    return {
+      theme: currentTheme,
+      fontFamily: ap?.font_family ?? 'Cascadia Mono, Sarasa Mono SC, Consolas, monospace',
+      fontSize: ap?.font_size ?? 14,
+      lineHeight: ap?.line_height ?? 1.2,
+      cursorStyle: ap?.cursor ?? 'bar',
+    };
+  }
+
+  function applyConfig(cfg: AppConfig) {
+    appConfig = cfg;
+    showStatusBar = cfg.general.show_status_bar;
+    notifyAfterSecs = cfg.general.notify_after_secs;
+    restoreSessionMode = cfg.general.restore_session;
+    confirmCloseRunning = cfg.general.confirm_close_running;
+    if (cfg.profiles.length > 0) {
+      profiles = cfg.profiles;
+    } else if (detectedProfiles.length > 0) {
+      profiles = detectedProfiles;
+    }
+    const theme = resolveTheme(cfg.appearance.theme, cfg.custom_themes);
+    currentTheme = theme;
+    applyThemeCssVars(theme, cfg.appearance.opacity);
+    const appearance = getCurrentAppearance();
+    for (const pane of paneMap.values()) {
+      pane.applyAppearance(appearance);
+    }
+  }
+
   function getDefaultProfile(): string {
+    const configured = appConfig?.general.default_profile;
+    if (configured && profiles.some((p) => p.name === configured)) {
+      return configured;
+    }
     return profiles.find((p) => p.name === 'cmd')?.name ?? profiles[0]?.name ?? 'cmd';
   }
 
@@ -286,6 +342,7 @@
       isCmdShell: isCmdProfile(profile),
       cwd: cwd || null,
       autoFocus: false,
+      appearance: getCurrentAppearance(),
       onWarning: (msg) => {
         warning = msg;
       },
@@ -301,7 +358,11 @@
         }
       },
       shouldClaimKey: (e) => {
-        const action = resolveAction(e, {}, true);
+        const action = resolveAction(
+          e,
+          appConfig?.keybindings ?? {},
+          appConfig?.history.ctrl_r_takeover ?? true,
+        );
         return action !== null && HANDLED_ACTIONS.has(action);
       },
     });
@@ -535,6 +596,7 @@
           !historyOpen &&
           !dirJumpOpen &&
           !favoritesOpen &&
+          !settingsOpen &&
           !pendingClose
         ) {
           focusLeaf(leafId);
@@ -587,6 +649,7 @@
     historyOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
+    settingsOpen = false;
     if (refocus && activeTab) {
       focusLeaf(activeTab.activePaneId);
     }
@@ -602,6 +665,7 @@
     historyOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
+    settingsOpen = false;
     commandPaletteOpen = true;
   }
 
@@ -611,6 +675,7 @@
     historyOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
+    settingsOpen = false;
     launchConfigsOpen = true;
   }
 
@@ -624,6 +689,7 @@
     launchConfigsOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
+    settingsOpen = false;
     historyOpen = true;
   }
 
@@ -637,6 +703,7 @@
     launchConfigsOpen = false;
     historyOpen = false;
     favoritesOpen = false;
+    settingsOpen = false;
     dirJumpOpen = true;
   }
 
@@ -650,7 +717,23 @@
     launchConfigsOpen = false;
     historyOpen = false;
     dirJumpOpen = false;
+    settingsOpen = false;
     favoritesOpen = true;
+  }
+
+  function toggleSettings() {
+    if (settingsOpen) {
+      closeOverlays(true);
+      return;
+    }
+    if (!appConfig) return;
+    closeSearch(false);
+    commandPaletteOpen = false;
+    launchConfigsOpen = false;
+    historyOpen = false;
+    dirJumpOpen = false;
+    favoritesOpen = false;
+    settingsOpen = true;
   }
 
   function handlePaletteAction(actionId: string) {
@@ -659,17 +742,13 @@
       openLaunchConfigs();
       return;
     }
-    if (actionId === 'open_settings') {
-      if (activeTab) focusLeaf(activeTab.activePaneId);
-      showTransientStatus('设置面板将在后续版本启用');
-      return;
-    }
     const opensOverlay =
       actionId === 'history_search' ||
       actionId === 'favorites' ||
       actionId === 'dir_jump' ||
       actionId === 'find' ||
-      actionId === 'command_palette';
+      actionId === 'command_palette' ||
+      actionId === 'open_settings';
     dispatchAction(actionId);
     if (!opensOverlay && activeTab) {
       focusLeaf(activeTab.activePaneId);
@@ -897,6 +976,10 @@
 
   async function requestClosePane(tabId: string, leafId: string) {
     if (closingPanes.has(leafId) || closingTabs.has(tabId)) return;
+    if (!confirmCloseRunning) {
+      performClosePane(tabId, leafId);
+      return;
+    }
     closingPanes.add(leafId);
     try {
       const running = await hasRunningProcess(leafId);
@@ -917,6 +1000,10 @@
     if (closingTabs.has(tabId)) return;
     const tab = tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    if (!confirmCloseRunning) {
+      performCloseTab(tabId);
+      return;
+    }
     closingTabs.add(tabId);
     try {
       const checks = await Promise.all(
@@ -1174,6 +1261,10 @@
       toggleFavorites();
       return true;
     }
+    if (action === 'open_settings') {
+      toggleSettings();
+      return true;
+    }
     return false;
   }
 
@@ -1214,6 +1305,15 @@
       return;
     }
 
+    if (settingsOpen && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!settingsRef?.handleEscape()) {
+        closeOverlays(true);
+      }
+      return;
+    }
+
     if ((commandPaletteOpen || historyOpen || dirJumpOpen) && e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -1221,11 +1321,20 @@
       return;
     }
 
-    const action = resolveAction(e, {}, true);
+    const action = resolveAction(
+      e,
+      appConfig?.keybindings ?? {},
+      appConfig?.history.ctrl_r_takeover ?? true,
+    );
     if (!action || !HANDLED_ACTIONS.has(action)) return;
 
     const anyOverlayOpen =
-      commandPaletteOpen || launchConfigsOpen || historyOpen || dirJumpOpen || favoritesOpen;
+      commandPaletteOpen ||
+      launchConfigsOpen ||
+      historyOpen ||
+      dirJumpOpen ||
+      favoritesOpen ||
+      settingsOpen;
 
     if (isUiEditable(e.target)) {
       if (action === 'find' && searchOpen) {
@@ -1301,6 +1410,7 @@
     let cancelled = false;
     let unlistenFocus: (() => void) | null = null;
     let unlistenClose: (() => void) | null = null;
+    let unlistenConfig: (() => void) | null = null;
 
     const onWinFocus = () => {
       windowFocused = true;
@@ -1378,15 +1488,46 @@
       })
       .catch(() => {});
 
+    void onConfigChanged((nextCfg) => {
+      if (!cancelled) {
+        applyConfig(nextCfg);
+      }
+    })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenConfig = unlisten;
+        }
+      })
+      .catch((err) => {
+        console.error('failed to register config://changed listener:', err);
+      });
+
     void (async () => {
       try {
-        const detected = await profilesList();
+        const [loadedCfg, detected] = await Promise.all([
+          configGet().catch((err) => {
+            console.warn('config_get failed:', err);
+            return null;
+          }),
+          profilesList(),
+        ]);
         if (cancelled) return;
-        if (detected.length === 0) {
+        detectedProfiles = detected;
+        if (loadedCfg && !appConfig) {
+          applyConfig(loadedCfg);
+        }
+        const effectiveConfig = appConfig ?? loadedCfg;
+        const availableProfiles =
+          effectiveConfig && effectiveConfig.profiles.length > 0
+            ? effectiveConfig.profiles
+            : detected;
+        if (availableProfiles.length === 0) {
           errorMessage = '未检测到可用的 Shell 配置。';
           return;
         }
-        profiles = detected;
+        profiles = availableProfiles;
 
         let bootstrap: WindowBootstrap | null = null;
         try {
@@ -1460,6 +1601,8 @@
       unlistenFocus = null;
       unlistenClose?.();
       unlistenClose = null;
+      unlistenConfig?.();
+      unlistenConfig = null;
     };
   });
 
@@ -1673,6 +1816,17 @@
       shellNames={profiles.map((p) => p.name)}
       onClose={() => closeOverlays(true)}
       onSelect={handleFavoriteSelect}
+    />
+  {/if}
+
+  {#if settingsOpen && appConfig}
+    <Settings
+      bind:this={settingsRef}
+      config={appConfig}
+      {profiles}
+      onClose={() => closeOverlays(true)}
+      onSaved={(saved) => applyConfig(saved)}
+      onHistoryCleared={() => showTransientStatus('已清空全部历史')}
     />
   {/if}
 

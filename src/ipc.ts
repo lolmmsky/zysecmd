@@ -71,6 +71,67 @@ export interface LayoutSummary {
   updatedAt: number;
 }
 
+export type RestoreSessionMode = 'always' | 'ask' | 'never';
+export type CursorStyle = 'block' | 'bar' | 'underline';
+
+export interface GeneralConfig {
+  default_profile: string;
+  restore_session: RestoreSessionMode;
+  confirm_close_running: boolean;
+  notify_after_secs: number;
+  show_status_bar: boolean;
+}
+
+export interface AppearanceConfig {
+  theme: string;
+  font_family: string;
+  font_size: number;
+  line_height: number;
+  opacity: number;
+  cursor: CursorStyle;
+}
+
+export interface HistoryConfig {
+  capture_from_shell: boolean;
+  ignore_leading_space: boolean;
+  ignore_patterns: string[];
+  retention_days: number;
+  ctrl_r_takeover: boolean;
+}
+
+export interface CustomTheme {
+  name: string;
+  background: string;
+  foreground: string;
+  cursor: string;
+  selection_background?: string | null;
+  black: string;
+  red: string;
+  green: string;
+  yellow: string;
+  blue: string;
+  magenta: string;
+  cyan: string;
+  white: string;
+  bright_black: string;
+  bright_red: string;
+  bright_green: string;
+  bright_yellow: string;
+  bright_blue: string;
+  bright_magenta: string;
+  bright_cyan: string;
+  bright_white: string;
+}
+
+export interface AppConfig {
+  general: GeneralConfig;
+  appearance: AppearanceConfig;
+  history: HistoryConfig;
+  profiles: ShellProfile[];
+  keybindings: Record<string, string>;
+  custom_themes: Record<string, CustomTheme>;
+}
+
 export interface WindowBootstrap {
   layoutName: string | null;
   initialState: string | null;
@@ -207,6 +268,22 @@ export async function layoutDelete(name: string): Promise<void> {
   return invoke<void>('layout_delete', { name });
 }
 
+export async function configGet(): Promise<AppConfig> {
+  return invoke<AppConfig>('config_get');
+}
+
+export async function configUpdate(config: AppConfig): Promise<AppConfig> {
+  return invoke<AppConfig>('config_update', { config });
+}
+
+export async function configOpenFile(): Promise<void> {
+  return invoke<void>('config_open_file');
+}
+
+export async function openExternal(target: string): Promise<void> {
+  return invoke<void>('open_external', { target });
+}
+
 export async function windowTakeBootstrap(): Promise<WindowBootstrap | null> {
   return invoke<WindowBootstrap | null>('window_take_bootstrap');
 }
@@ -229,4 +306,8 @@ export function onCwd(handler: (event: CwdEvent) => void): Promise<UnlistenFn> {
 
 export function onPtyExit(handler: (event: PtyExitEvent) => void): Promise<UnlistenFn> {
   return listen<PtyExitEvent>('pty://exit', (e) => handler(e.payload));
+}
+
+export function onConfigChanged(handler: (config: AppConfig) => void): Promise<UnlistenFn> {
+  return listen<AppConfig>('config://changed', (e) => handler(e.payload));
 }

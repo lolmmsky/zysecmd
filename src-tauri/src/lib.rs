@@ -1,9 +1,11 @@
+pub mod config;
 pub mod error;
 pub mod ipc;
 pub mod pty;
 pub mod shell;
 pub mod store;
 
+use crate::config::{validate_config, ConfigManager};
 use crate::ipc::{AppState, WindowBootstrap};
 use crate::pty::manager::PtyManager;
 use crate::shell::{detect_profiles, materialize_scripts};
@@ -13,6 +15,7 @@ use crate::store::{
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent};
 
@@ -33,14 +36,22 @@ pub fn run() {
     let dir_store = DirStore::new(db.clone());
     let favorites_store = FavoritesStore::new(db.clone());
     let layouts_store = LayoutsStore::new(db);
-    let privacy_filter = PrivacyFilter::default_filter();
-    if let Err(err) = history_store.prune(180, now_unix_ms()) {
+    let detected_profiles = detect_profiles();
+    let config_manager = Arc::new(
+        ConfigManager::load_or_create(&data_dir, detected_profiles)
+            .expect("failed to load or create config.toml"),
+    );
+    let initial_cfg = config_manager.get();
+    let privacy_filter = validate_config(&initial_cfg).unwrap_or_else(|err| {
+        tracing::error!("invalid initial config filter: {err}; falling back to default filter");
+        PrivacyFilter::default_filter()
+    });
+    if let Err(err) = history_store.prune(initial_cfg.history.retention_days, now_unix_ms()) {
         tracing::warn!("failed to prune command_runs: {err}");
     }
-    let profiles = detect_profiles();
     let app_state = AppState {
         pty_manager: Arc::new(PtyManager::new(scripts)),
-        profiles: RwLock::new(profiles),
+        profiles: Arc::new(RwLock::new(initial_cfg.profiles)),
         data_dir,
         window_bootstrap: Mutex::new(HashMap::<String, WindowBootstrap>::new()),
         history_store,
@@ -48,7 +59,11 @@ pub fn run() {
         favorites_store,
         layouts_store,
         privacy_filter: Arc::new(RwLock::new(privacy_filter)),
+        capture_from_shell: Arc::new(AtomicBool::new(initial_cfg.history.capture_from_shell)),
+        config_manager,
     };
+    let watcher_manager = Arc::clone(&app_state.config_manager);
+    let watcher_handles = app_state.handles();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -66,6 +81,10 @@ pub fn run() {
                 .build(),
         )
         .manage(app_state)
+        .setup(move |app| {
+            watcher_manager.start_watcher(app.handle().clone(), watcher_handles);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             ipc::pty_spawn,
             ipc::pty_write,
@@ -86,6 +105,10 @@ pub fn run() {
             ipc::layout_load,
             ipc::layout_list,
             ipc::layout_delete,
+            ipc::config_get,
+            ipc::config_update,
+            ipc::config_open_file,
+            ipc::open_external,
             ipc::window_take_bootstrap,
         ])
         .build(tauri::generate_context!())
