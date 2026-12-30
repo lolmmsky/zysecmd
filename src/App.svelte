@@ -425,34 +425,29 @@
     favoritesOpen = true;
   }
 
-  function handleHistorySelect(command: string, execute: boolean) {
+  function sendCommandToActivePane(command: string, execute: boolean) {
     const pane = getActivePane();
     closeOverlays(true);
     if (!pane) return;
-    const text = execute ? `${command}\r` : command;
+    const cleaned = command.replace(/[\r\n]+$/, '');
+    if (cleaned.trim().length === 0) return;
+    const text = execute ? `${cleaned}\r` : cleaned;
     const sent = pane.sendInput(text);
     if (sent && execute && pane.isCmd()) {
       void historyRecordBestEffort({
-        command,
+        command: cleaned,
         cwd: pane.getCwd(),
         shell: pane.getProfileName(),
       }).catch(() => {});
     }
   }
 
+  function handleHistorySelect(command: string, execute: boolean) {
+    sendCommandToActivePane(command, execute);
+  }
+
   function handleFavoriteSelect(command: string, execute: boolean) {
-    const pane = getActivePane();
-    closeOverlays(true);
-    if (!pane) return;
-    const text = execute ? `${command}\r` : command;
-    const sent = pane.sendInput(text);
-    if (sent && execute && pane.isCmd()) {
-      void historyRecordBestEffort({
-        command,
-        cwd: pane.getCwd(),
-        shell: pane.getProfileName(),
-      }).catch(() => {});
-    }
+    sendCommandToActivePane(command, execute);
   }
 
   function handleDirSelect(cdCommand: string) {

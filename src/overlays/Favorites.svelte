@@ -1,12 +1,18 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import {
     favoritesDelete,
     favoritesList,
     favoritesUpsert,
     type Favorite,
   } from '../ipc';
-  import { parseParams, renderTemplate, type TemplateParam } from './template';
+  import {
+    normalizeSortOrder,
+    parseParams,
+    prepareFavoriteCommand,
+    renderTemplate,
+    type TemplateParam,
+  } from './template';
 
   type ViewMode = 'list' | 'params' | 'edit';
 
@@ -34,7 +40,7 @@
 
   let activeFavorite = $state<Favorite | null>(null);
   let activeParams = $state<TemplateParam[]>([]);
-  let paramValues = $state<Record<string, string>>({});
+  let paramValues = $state<Record<string, string>>(Object.create(null));
   let pendingExecute = $state(true);
 
   let formId = $state<number | null>(null);
@@ -43,7 +49,10 @@
   let formDescription = $state('');
   let formTags = $state('');
   let formShell = $state('');
-  let formSortOrder = $state('0');
+  let formSortOrder = $state<number | null>(0);
+
+  let viewSeq = 0;
+  let destroyed = false;
 
   let filterInputEl = $state<HTMLInputElement | undefined>();
   let firstParamInputEl = $state<HTMLInputElement | undefined>();
@@ -143,6 +152,10 @@
   });
 
   export function handleEscape(): boolean {
+    if (mode === 'edit' && confirmEditDelete) {
+      confirmEditDelete = false;
+      return true;
+    }
     if (mode === 'params' || mode === 'edit') {
       void backToList();
       return true;
@@ -154,20 +167,27 @@
     return false;
   }
 
-  async function loadFavorites(selectId?: number | null) {
+  async function loadFavorites(selectId?: number | null): Promise<boolean> {
     loading = true;
     errorMsg = null;
     try {
       const next = await favoritesList();
+      if (destroyed) return false;
       items = next;
       if (selectId !== undefined && selectId !== null) {
         const idx = filteredItems.findIndex((row) => row.item.id === selectId);
         selectedIndex = idx >= 0 ? idx : 0;
       }
+      return true;
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
+      if (!destroyed) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+      return false;
     } finally {
-      loading = false;
+      if (!destroyed) {
+        loading = false;
+      }
     }
   }
 
@@ -185,16 +205,20 @@
     scrollSelectedIntoView();
   }
 
-  async function backToList() {
+  async function backToList(options?: { preserveError?: boolean }) {
+    viewSeq += 1;
     mode = 'list';
     activeFavorite = null;
     activeParams = [];
-    paramValues = {};
+    paramValues = Object.create(null);
     formError = null;
-    errorMsg = null;
+    if (!options?.preserveError) {
+      errorMsg = null;
+    }
     confirmDeleteId = null;
     confirmEditDelete = false;
     await tick();
+    if (destroyed) return;
     filterInputEl?.focus();
     scrollSelectedIntoView();
   }
@@ -203,21 +227,29 @@
     confirmDeleteId = null;
     const params = parseParams(item.template);
     if (params.length === 0) {
-      const cmd = execute ? item.template : item.template.replace(/[\r\n]+$/, '');
-      onSelect(cmd, execute);
+      const prepared = prepareFavoriteCommand(item.template, execute);
+      if (!prepared.ok) {
+        errorMsg = prepared.reason;
+        return;
+      }
+      errorMsg = null;
+      onSelect(prepared.command, execute);
       return;
     }
 
-    const initial: Record<string, string> = {};
+    const initial: Record<string, string> = Object.create(null);
     for (const param of params) {
       initial[param.name] = param.defaultValue;
     }
+    viewSeq += 1;
+    errorMsg = null;
     activeFavorite = item;
     activeParams = params;
     paramValues = initial;
     pendingExecute = execute;
     mode = 'params';
     await tick();
+    if (destroyed) return;
     firstParamInputEl?.focus();
     firstParamInputEl?.select();
   }
@@ -225,45 +257,55 @@
   function submitParams(execute: boolean) {
     if (!activeFavorite) return;
     const rendered = renderTemplate(activeFavorite.template, paramValues);
-    const cmd = execute ? rendered : rendered.replace(/[\r\n]+$/, '');
-    onSelect(cmd, execute);
+    const prepared = prepareFavoriteCommand(rendered, execute);
+    if (!prepared.ok) {
+      errorMsg = prepared.reason;
+      return;
+    }
+    errorMsg = null;
+    onSelect(prepared.command, execute);
   }
 
   async function openNewForm() {
+    viewSeq += 1;
     formId = null;
     formName = '';
     formTemplate = '';
     formDescription = '';
     formTags = '';
     formShell = '';
-    formSortOrder = '0';
+    formSortOrder = 0;
     formError = null;
     errorMsg = null;
     confirmDeleteId = null;
     confirmEditDelete = false;
     mode = 'edit';
     await tick();
+    if (destroyed) return;
     formNameInputEl?.focus();
   }
 
   async function openEditForm(item: Favorite) {
+    viewSeq += 1;
     formId = item.id;
     formName = item.name;
     formTemplate = item.template;
     formDescription = item.description ?? '';
     formTags = item.tags ?? '';
     formShell = item.shell ?? '';
-    formSortOrder = String(item.sortOrder);
+    formSortOrder = item.sortOrder;
     formError = null;
     errorMsg = null;
     confirmDeleteId = null;
     confirmEditDelete = false;
     mode = 'edit';
     await tick();
+    if (destroyed) return;
     formNameInputEl?.focus();
   }
 
   async function saveFavorite() {
+    if (saving) return;
     const trimmedName = formName.trim();
     if (!trimmedName) {
       formError = '名称不能为空';
@@ -274,11 +316,8 @@
       return;
     }
 
-    const parsedOrder = Number(formSortOrder.trim());
-    const sortOrder =
-      formSortOrder.trim() !== '' && Number.isFinite(parsedOrder)
-        ? Math.trunc(parsedOrder)
-        : 0;
+    const sortOrder = normalizeSortOrder(formSortOrder);
+    const saveSeq = viewSeq;
 
     saving = true;
     formError = null;
@@ -292,8 +331,11 @@
         shell: formShell.trim() || null,
         sortOrder,
       });
-      await loadFavorites(saved.id);
-      await backToList();
+      if (destroyed) return;
+      await loadFavorites(viewSeq === saveSeq ? saved.id : null);
+      if (destroyed || viewSeq !== saveSeq || mode !== 'edit') return;
+      await backToList({ preserveError: true });
+      if (destroyed) return;
       if (saved.id !== null) {
         const idx = filteredItems.findIndex((row) => row.item.id === saved.id);
         if (idx >= 0) {
@@ -302,9 +344,13 @@
         }
       }
     } catch (err) {
-      formError = err instanceof Error ? err.message : String(err);
+      if (!destroyed && viewSeq === saveSeq) {
+        formError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      saving = false;
+      if (!destroyed) {
+        saving = false;
+      }
     }
   }
 
@@ -375,7 +421,9 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      void backToList();
+      if (!handleEscape()) {
+        onClose();
+      }
     } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       void saveFavorite();
@@ -385,6 +433,10 @@
   onMount(() => {
     filterInputEl?.focus();
     void loadFavorites();
+  });
+
+  onDestroy(() => {
+    destroyed = true;
   });
 </script>
 
@@ -569,6 +621,10 @@
         </button>
       </div>
 
+      {#if errorMsg}
+        <div class="overlay-error" role="alert">{errorMsg}</div>
+      {/if}
+
       <div class="sub-body">
         {#if activeFavorite.description}
           <p class="param-desc">{activeFavorite.description}</p>
@@ -740,6 +796,7 @@
             <span class="field-label">排序</span>
             <input
               type="number"
+              step="1"
               class="field-input mono"
               bind:value={formSortOrder}
               onkeydown={handleFormKeyDown}

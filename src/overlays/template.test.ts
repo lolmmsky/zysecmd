@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { parseParams, renderTemplate } from './template';
+import {
+  normalizeSortOrder,
+  parseParams,
+  prepareFavoriteCommand,
+  renderTemplate,
+} from './template';
 
 describe('template parser', () => {
   it('parses parameter with default value', () => {
@@ -73,5 +78,70 @@ describe('template parser', () => {
     expect(renderTemplate('{{constructor}}|{{toString:fallback}}|{{hasOwnProperty}}', {})).toBe(
       '|fallback|',
     );
+  });
+
+  it('supports __proto__ param values via null-prototype dictionary', () => {
+    const values: Record<string, string> = Object.create(null);
+    values['__proto__'] = 'custom';
+    expect(renderTemplate('echo {{__proto__:default}}', values)).toBe('echo custom');
+  });
+});
+
+describe('normalizeSortOrder', () => {
+  it('handles finite numbers, numeric strings, and invalid values', () => {
+    expect(normalizeSortOrder(0)).toBe(0);
+    expect(normalizeSortOrder(12.9)).toBe(12);
+    expect(normalizeSortOrder(-3)).toBe(-3);
+    expect(normalizeSortOrder(-0.5)).toBe(0);
+    expect(normalizeSortOrder(null)).toBe(0);
+    expect(normalizeSortOrder(Number.NaN)).toBe(0);
+    expect(normalizeSortOrder(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(normalizeSortOrder('42')).toBe(42);
+    expect(normalizeSortOrder(' -7.8 ')).toBe(-7);
+    expect(normalizeSortOrder('')).toBe(0);
+    expect(normalizeSortOrder('abc')).toBe(0);
+  });
+});
+
+describe('prepareFavoriteCommand', () => {
+  it('strips trailing CR/LF on both execute and insert', () => {
+    expect(prepareFavoriteCommand('echo hi\r\n', true)).toEqual({
+      ok: true,
+      command: 'echo hi',
+    });
+    expect(prepareFavoriteCommand('echo hi\n\r', false)).toEqual({
+      ok: true,
+      command: 'echo hi',
+    });
+    expect(prepareFavoriteCommand(' echo secret\r\n', false)).toEqual({
+      ok: true,
+      command: ' echo secret',
+    });
+  });
+
+  it('rejects multiline commands when execute is false and allows them when true', () => {
+    expect(prepareFavoriteCommand('echo a\necho b\r\n', false)).toEqual({
+      ok: false,
+      reason: '多行模板不支持「填入不执行」，请直接执行或改为单行',
+    });
+    expect(prepareFavoriteCommand('echo a\recho b', false)).toEqual({
+      ok: false,
+      reason: '多行模板不支持「填入不执行」，请直接执行或改为单行',
+    });
+    expect(prepareFavoriteCommand('echo a\necho b\r\n', true)).toEqual({
+      ok: true,
+      command: 'echo a\necho b',
+    });
+  });
+
+  it('rejects empty commands after stripping trailing newlines', () => {
+    expect(prepareFavoriteCommand('', true)).toEqual({
+      ok: false,
+      reason: '命令不能为空',
+    });
+    expect(prepareFavoriteCommand('   \r\n', false)).toEqual({
+      ok: false,
+      reason: '命令不能为空',
+    });
   });
 });
