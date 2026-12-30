@@ -9,7 +9,6 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   historyRecordBestEffort,
   onCwd,
-  onPromptReady,
   onPtyExit,
   ptyKill,
   ptyResize,
@@ -60,12 +59,10 @@ export class TerminalPane {
   private scrollDisposable: IDisposable | null = null;
   private osc133Disposable: IDisposable | null = null;
   private promptMarker: IMarker | null = null;
-  private sawOsc133B = false;
   private unlistenExit: UnlistenFn | null = null;
   private unlistenCwd: UnlistenFn | null = null;
-  private unlistenPromptReady: UnlistenFn | null = null;
 
-  private writeQueue: Array<Uint8Array | (() => void)> = [];
+  private writeQueue: Uint8Array[] = [];
   private writing = false;
   private paneId: string | null = null;
   private currentCwd: string | null;
@@ -190,16 +187,11 @@ export class TerminalPane {
       if (this.cmdCapture) {
         this.osc133Disposable = this.term.parser.registerOscHandler(133, (data) => {
           if (this.disposed || !this.cmdCapture) return true;
-          if (data === 'A') {
-            this.sawOsc133B = false;
+          if (data === 'A' || data === 'C') {
             this.cmdCapture.onOutputClearedOrCommandStart();
             this.clearPromptMarker();
           } else if (data === 'B') {
-            this.sawOsc133B = true;
             this.capturePromptReadyCursor();
-          } else if (data === 'C') {
-            this.cmdCapture.onOutputClearedOrCommandStart();
-            this.clearPromptMarker();
           }
           return true;
         });
@@ -268,27 +260,6 @@ export class TerminalPane {
         return;
       }
       this.unlistenCwd = unlistenCwd;
-
-      if (this.cmdCapture) {
-        const unlistenPromptReady = await onPromptReady((event) => {
-          if (
-            !this.disposed &&
-            this.cmdCapture &&
-            this.paneId !== null &&
-            event.paneId === this.paneId
-          ) {
-            this.enqueueAfterWrites(() => {
-              if (this.disposed || !this.cmdCapture || this.sawOsc133B) return;
-              this.capturePromptReadyCursor();
-            });
-          }
-        });
-        if (this.disposed) {
-          unlistenPromptReady();
-          return;
-        }
-        this.unlistenPromptReady = unlistenPromptReady;
-      }
 
       const result = await ptySpawn(
         this.options.profile,
@@ -404,8 +375,8 @@ export class TerminalPane {
     return this.isCmdShell;
   }
 
-  sendInput(text: string): void {
-    if (this.disposed || !this.paneId || text.length === 0) return;
+  sendInput(text: string): boolean {
+    if (this.disposed || !this.paneId || text.length === 0) return false;
     if (this.cmdCapture && (text.includes('\r') || text.includes('\x03'))) {
       this.cmdCapture.onOutputClearedOrCommandStart();
       this.clearPromptMarker();
@@ -413,6 +384,7 @@ export class TerminalPane {
     void ptyWrite(this.paneId, text).catch((err) => {
       console.error('Failed to write to PTY:', err);
     });
+    return true;
   }
 
   syncSize(): void {
@@ -477,9 +449,6 @@ export class TerminalPane {
 
     this.unlistenCwd?.();
     this.unlistenCwd = null;
-
-    this.unlistenPromptReady?.();
-    this.unlistenPromptReady = null;
 
     this.writeQueue.length = 0;
     this.writing = false;
@@ -645,33 +614,22 @@ export class TerminalPane {
     }
   }
 
-  private enqueueAfterWrites(fn: () => void): void {
-    if (this.disposed) return;
-    if (!this.writing && this.writeQueue.length === 0) {
-      fn();
-      return;
-    }
-    this.writeQueue.push(fn);
-  }
-
   private drainWriteQueue(): void {
-    while (!this.disposed) {
-      const next = this.writeQueue.shift();
-      if (!next) {
-        this.writing = false;
-        return;
-      }
-      if (typeof next === 'function') {
-        next();
-        continue;
-      }
-      this.writing = true;
-      this.term.write(next, () => {
-        this.drainWriteQueue();
-      });
+    if (this.disposed) {
+      this.writeQueue.length = 0;
+      this.writing = false;
       return;
     }
-    this.writeQueue.length = 0;
-    this.writing = false;
+
+    const next = this.writeQueue.shift();
+    if (!next) {
+      this.writing = false;
+      return;
+    }
+
+    this.writing = true;
+    this.term.write(next, () => {
+      this.drainWriteQueue();
+    });
   }
 }

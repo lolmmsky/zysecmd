@@ -13,6 +13,7 @@
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
   import DirJump from './overlays/DirJump.svelte';
+  import { resolveCdShell, type CdShellKind } from './overlays/format';
   import HistorySearch from './overlays/HistorySearch.svelte';
   import {
     adjustActiveSplit,
@@ -112,13 +113,13 @@
     return profiles.find((p) => p.name === 'cmd')?.name ?? profiles[0]?.name ?? 'cmd';
   }
 
-  function isCmdProfile(profileName: string): boolean {
+  function resolveProfileShellKind(profileName: string): CdShellKind {
     const profile = profiles.find((p) => p.name === profileName);
-    if (!profile) {
-      return profileName.trim().toLowerCase() === 'cmd';
-    }
-    const base = profile.command.split(/[\\/]/).pop()?.toLowerCase() ?? profile.command.toLowerCase();
-    return base === 'cmd' || base === 'cmd.exe';
+    return resolveCdShell(profile ? profile.command : profileName);
+  }
+
+  function isCmdProfile(profileName: string): boolean {
+    return resolveProfileShellKind(profileName) === 'cmd';
   }
 
   function cwdBasename(cwd: string): string {
@@ -338,8 +339,8 @@
     closeOverlays(true);
     if (!pane) return;
     const text = execute ? `${command}\r` : command;
-    pane.sendInput(text);
-    if (execute && pane.isCmd()) {
+    const sent = pane.sendInput(text);
+    if (sent && execute && pane.isCmd()) {
       void historyRecordBestEffort({
         command,
         cwd: pane.getCwd(),
@@ -991,7 +992,7 @@
 
   {#if dirJumpOpen && activeLeaf}
     <DirJump
-      profileName={activeLeaf.profile}
+      shellKind={resolveProfileShellKind(activeLeaf.profile)}
       onClose={() => closeOverlays(true)}
       onSelect={handleDirSelect}
     />

@@ -342,3 +342,120 @@ fn emit_shell_event(app: &AppHandle, ctx: SessionEventCtx) {
         tracing::debug!("failed to emit shell event to {}: {err}", ctx.window_label);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Db;
+
+    fn make_ctx(shell_kind: ShellKind, shell_name: &str, cwd: Option<&str>, event: ShellLifecycleEvent) -> SessionEventCtx {
+        SessionEventCtx {
+            pane_id: "pane-1".to_string(),
+            window_label: "main".to_string(),
+            shell_name: shell_name.to_string(),
+            shell_kind,
+            cwd: cwd.map(ToOwned::to_owned),
+            event,
+        }
+    }
+
+    #[test]
+    fn persist_shell_event_skips_cmd_end_records_pwsh_with_filter_and_tracks_cwd() {
+        let db = Db::open_in_memory().expect("open in-memory db");
+        let history_store = HistoryStore::new(db.clone());
+        let dir_store = DirStore::new(db);
+        let filter = RwLock::new(PrivacyFilter::default_filter());
+
+        // cmd.exe CommandEnd must be skipped to prevent double-recording.
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &filter,
+            &make_ctx(
+                ShellKind::Cmd,
+                "cmd",
+                Some("L:\\aisoft\\rustcmd"),
+                ShellLifecycleEvent::CommandEnd {
+                    exit_code: None,
+                    duration_ms: Some(120),
+                    command: Some("dir".to_string()),
+                },
+            ),
+        );
+        assert!(history_store
+            .search("", None, 10)
+            .expect("search history")
+            .is_empty());
+
+        // Non-cmd CommandEnd persists normal commands and filters private ones.
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &filter,
+            &make_ctx(
+                ShellKind::PowerShell,
+                "pwsh",
+                Some("L:\\aisoft\\rustcmd"),
+                ShellLifecycleEvent::CommandEnd {
+                    exit_code: Some(1),
+                    duration_ms: Some(250),
+                    command: Some("cargo test".to_string()),
+                },
+            ),
+        );
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &filter,
+            &make_ctx(
+                ShellKind::PowerShell,
+                "pwsh",
+                Some("L:\\aisoft\\rustcmd"),
+                ShellLifecycleEvent::CommandEnd {
+                    exit_code: Some(0),
+                    duration_ms: Some(50),
+                    command: Some(" echo hidden".to_string()),
+                },
+            ),
+        );
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &filter,
+            &make_ctx(
+                ShellKind::Bash,
+                "git-bash",
+                Some("/tmp"),
+                ShellLifecycleEvent::CommandEnd {
+                    exit_code: Some(0),
+                    duration_ms: Some(30),
+                    command: Some("curl -H token=secret".to_string()),
+                },
+            ),
+        );
+
+        let hits = history_store
+            .search("", None, 10)
+            .expect("search history");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].command, "cargo test");
+        assert_eq!(hits[0].fail_count, 1);
+
+        // Cwd events persist directory visits into DirStore.
+        persist_shell_event(
+            &history_store,
+            &dir_store,
+            &filter,
+            &make_ctx(
+                ShellKind::Cmd,
+                "cmd",
+                Some("L:\\aisoft\\rustcmd"),
+                ShellLifecycleEvent::Cwd("L:\\aisoft\\rustcmd".to_string()),
+            ),
+        );
+        let dirs = dir_store.search("", 10).expect("search dirs");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, "L:\\aisoft\\rustcmd");
+        assert_eq!(dirs[0].visit_count, 1);
+    }
+}

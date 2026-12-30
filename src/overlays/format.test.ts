@@ -1,29 +1,78 @@
 import { describe, expect, it } from 'vitest';
-import { buildCdCommand, formatRelativeTime } from './format';
+import { buildCdCommand, formatRelativeTime, resolveCdShell } from './format';
+
+describe('resolveCdShell', () => {
+  it('resolves profile names and executable paths', () => {
+    expect(resolveCdShell('cmd')).toBe('cmd');
+    expect(resolveCdShell('C:\\Windows\\System32\\cmd.exe')).toBe('cmd');
+    expect(resolveCdShell('pwsh')).toBe('pwsh');
+    expect(resolveCdShell('C:\\Program Files\\PowerShell\\7\\pwsh.exe')).toBe('pwsh');
+    expect(resolveCdShell('powershell')).toBe('pwsh');
+    expect(resolveCdShell('git-bash')).toBe('bash');
+    expect(resolveCdShell('C:\\Program Files\\Git\\bin\\bash.exe')).toBe('bash');
+    expect(resolveCdShell('wsl:Ubuntu')).toBe('bash');
+    expect(resolveCdShell('wsl.exe')).toBe('bash');
+  });
+});
 
 describe('buildCdCommand', () => {
-  it('formats cmd cd /d command and strips quotes and control chars', () => {
-    expect(buildCdCommand('L:\\aisoft\\rustcmd', 'cmd')).toBe('cd /d "L:\\aisoft\\rustcmd"\r');
-    expect(buildCdCommand('C:\\bad"path\r\n\0', 'CMD')).toBe('cd /d "C:\\badpath"\r');
+  it('formats safe cmd cd /d command and strips ASCII control chars', () => {
+    expect(buildCdCommand('L:\\aisoft\\rustcmd', 'cmd')).toEqual({
+      ok: true,
+      command: 'cd /d "L:\\aisoft\\rustcmd"\r',
+    });
+    expect(buildCdCommand('C:\\demo\x03\x1b\r\n\0\x7f', 'CMD')).toEqual({
+      ok: true,
+      command: 'cd /d "C:\\demo"\r',
+    });
   });
 
-  it('formats PowerShell Set-Location -LiteralPath and doubles single quotes', () => {
-    expect(buildCdCommand("D:\\my 'proj'", 'pwsh')).toBe(
-      "Set-Location -LiteralPath 'D:\\my ''proj'''\r",
-    );
-    expect(buildCdCommand('C:\\Users\\demo\n', 'powershell')).toBe(
-      "Set-Location -LiteralPath 'C:\\Users\\demo'\r",
+  it('rejects cmd paths containing double quotes, percent signs, or exclamation marks', () => {
+    const withQuote = buildCdCommand('C:\\bad"path', 'cmd');
+    expect(withQuote.ok).toBe(false);
+
+    const withPercent = buildCdCommand('C:\\%OS%\\dir', 'cmd');
+    expect(withPercent.ok).toBe(false);
+
+    const withBang = buildCdCommand('C:\\!VAR!\\dir', 'cmd.exe');
+    expect(withBang.ok).toBe(false);
+  });
+
+  it('escapes ASCII and curly single quotes for PowerShell and strips control chars', () => {
+    expect(buildCdCommand("D:\\my 'proj'", 'pwsh')).toEqual({
+      ok: true,
+      command: "Set-Location -LiteralPath 'D:\\my ''proj'''\r",
+    });
+    expect(buildCdCommand('D:\\a\u2018b\u2019c\u201ad\u201be\x03\x1b', 'powershell')).toEqual({
+      ok: true,
+      command: "Set-Location -LiteralPath 'D:\\a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'\r",
+    });
+    expect(buildCdCommand('C:\\Users\\demo\n', 'C:\\Program Files\\PowerShell\\7\\pwsh.exe')).toEqual(
+      {
+        ok: true,
+        command: "Set-Location -LiteralPath 'C:\\Users\\demo'\r",
+      },
     );
   });
 
-  it('formats bash / git-bash / wsl cd command and escapes single quotes', () => {
-    expect(buildCdCommand("/home/user/it's here", 'git-bash')).toBe(
-      "cd '/home/user/it'\\''s here'\r",
-    );
-    expect(buildCdCommand('/mnt/l/aisoft/rustcmd\r\0', 'wsl:Ubuntu')).toBe(
-      "cd '/mnt/l/aisoft/rustcmd'\r",
-    );
-    expect(buildCdCommand('/tmp/a b', 'bash')).toBe("cd '/tmp/a b'\r");
+  it('formats bash / git-bash / wsl cd command, escapes single quotes, and strips control chars', () => {
+    expect(buildCdCommand("/home/user/it's here", 'git-bash')).toEqual({
+      ok: true,
+      command: "cd '/home/user/it'\\''s here'\r",
+    });
+    expect(buildCdCommand('/mnt/l/aisoft/rustcmd\x1b\r\0', 'wsl:Ubuntu')).toEqual({
+      ok: true,
+      command: "cd '/mnt/l/aisoft/rustcmd'\r",
+    });
+    expect(buildCdCommand('/tmp/a b', 'bash')).toEqual({
+      ok: true,
+      command: "cd '/tmp/a b'\r",
+    });
+  });
+
+  it('rejects empty paths after stripping control chars', () => {
+    expect(buildCdCommand('\r\n\x03\x1b\0', 'cmd').ok).toBe(false);
+    expect(buildCdCommand('   ', 'pwsh').ok).toBe(false);
   });
 });
 

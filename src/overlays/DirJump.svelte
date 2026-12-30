@@ -1,15 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { dirsSearch, type DirHit } from '../ipc';
-  import { buildCdCommand, formatRelativeTime } from './format';
+  import { buildCdCommand, formatRelativeTime, type CdShellKind } from './format';
 
   interface Props {
-    profileName: string;
+    shellKind: CdShellKind;
     onClose: () => void;
     onSelect: (cdCommand: string) => void;
   }
 
-  let { profileName, onClose, onSelect }: Props = $props();
+  let { shellKind, onClose, onSelect }: Props = $props();
 
   let query = $state('');
   let hits = $state<DirHit[]>([]);
@@ -60,7 +60,13 @@
   }
 
   function selectHit(hit: DirHit) {
-    onSelect(buildCdCommand(hit.path, profileName));
+    const result = buildCdCommand(hit.path, shellKind);
+    if (!result.ok) {
+      errorMsg = result.reason;
+      return;
+    }
+    errorMsg = null;
+    onSelect(result.command);
   }
 
   function handleKeyDown(e: KeyboardEvent) {

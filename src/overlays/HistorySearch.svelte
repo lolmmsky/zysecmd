@@ -72,13 +72,14 @@
 
   async function removeEntry(command: string) {
     errorMsg = null;
+    const seqAtStart = requestSeq;
     try {
       await historyDelete(command);
-      requestSeq += 1;
-      loading = false;
-      hits = hits.filter((hit) => hit.command !== command);
-      if (selectedIndex >= hits.length) {
-        selectedIndex = Math.max(0, hits.length - 1);
+      if (requestSeq === seqAtStart) {
+        hits = hits.filter((hit) => hit.command !== command);
+        if (selectedIndex >= hits.length) {
+          selectedIndex = Math.max(0, hits.length - 1);
+        }
       }
       inputEl?.focus();
     } catch (err) {
