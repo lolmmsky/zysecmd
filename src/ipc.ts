@@ -135,6 +135,13 @@ export interface AppConfig {
 export interface WindowBootstrap {
   layoutName: string | null;
   initialState: string | null;
+  initialCwd: string | null;
+}
+
+export interface ContextMenuStatus {
+  supported: boolean;
+  registered: boolean;
+  exePath: string;
 }
 
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
@@ -191,10 +198,12 @@ export async function profilesList(): Promise<ShellProfile[]> {
 export async function windowNew(opts?: {
   layoutName?: string;
   initialState?: string;
+  initialCwd?: string;
 }): Promise<void> {
   return invoke<void>('window_new', {
     layoutName: opts?.layoutName ?? null,
     initialState: opts?.initialState ?? null,
+    initialCwd: opts?.initialCwd ?? null,
   });
 }
 
@@ -286,6 +295,14 @@ export async function openExternal(target: string): Promise<void> {
 
 export async function windowTakeBootstrap(): Promise<WindowBootstrap | null> {
   return invoke<WindowBootstrap | null>('window_take_bootstrap');
+}
+
+export async function contextMenuStatus(): Promise<ContextMenuStatus> {
+  return invoke<ContextMenuStatus>('context_menu_status');
+}
+
+export async function contextMenuSet(enabled: boolean): Promise<ContextMenuStatus> {
+  return invoke<ContextMenuStatus>('context_menu_set', { enabled });
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {

@@ -1,0 +1,295 @@
+use crate::error::AppResult;
+use serde::Serialize;
+
+#[cfg(windows)]
+use crate::error::AppError;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+const MENU_LABEL: &str = "在此处打开 zysecmd";
+#[cfg(windows)]
+const BG_KEY: &str = r"HKCU\Software\Classes\Directory\Background\shell\zysecmd";
+#[cfg(windows)]
+const BG_CMD_KEY: &str = r"HKCU\Software\Classes\Directory\Background\shell\zysecmd\command";
+#[cfg(windows)]
+const DIR_KEY: &str = r"HKCU\Software\Classes\Directory\shell\zysecmd";
+#[cfg(windows)]
+const DIR_CMD_KEY: &str = r"HKCU\Software\Classes\Directory\shell\zysecmd\command";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextMenuStatus {
+    pub supported: bool,
+    pub registered: bool,
+    pub exe_path: String,
+}
+
+/// Builds the Explorer `command` default value using `<placeholder>\.` so
+/// drive roots (e.g. `D:\`) never escape the closing double quote under
+/// `CommandLineToArgvW`.
+pub fn build_command_value(exe_path: &str, placeholder: &str) -> String {
+    format!("\"{exe_path}\" --cwd \"{placeholder}\\.\"")
+}
+
+/// Builds the Explorer `Icon` registry value pointing at the executable's main icon.
+pub fn build_icon_value(exe_path: &str) -> String {
+    format!("{exe_path},0")
+}
+
+fn normalize_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "." {
+        return Some(trimmed.to_string());
+    }
+    let normalized = if let Some(stripped) = trimmed
+        .strip_suffix("\\.")
+        .or_else(|| trimmed.strip_suffix("/."))
+    {
+        if stripped.is_empty() {
+            trimmed.to_string()
+        } else {
+            let bytes = stripped.as_bytes();
+            if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                format!("{stripped}\\")
+            } else {
+                stripped.to_string()
+            }
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// Extracts and normalizes `--cwd <path>` or `--cwd=<path>` from CLI arguments.
+pub fn parse_cwd_from_args(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cwd" {
+            let val = iter.next()?;
+            return normalize_cwd(val);
+        }
+        if let Some(val) = arg.strip_prefix("--cwd=") {
+            return normalize_cwd(val);
+        }
+    }
+    None
+}
+
+fn current_exe_path() -> AppResult<String> {
+    let exe = std::env::current_exe()?;
+    Ok(exe.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn reg_command() -> Command {
+    let mut cmd = Command::new("reg.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(windows)]
+fn reg_run(args: &[&str], action: &str) -> AppResult<()> {
+    let output = reg_command().args(args).output().map_err(AppError::Io)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exit code {:?}", output.status.code())
+    };
+    Err(AppError::Config(format!(
+        "failed to {action} registry key: {detail}"
+    )))
+}
+
+#[cfg(windows)]
+fn reg_add_default(key: &str, value: &str) -> AppResult<()> {
+    reg_run(&["add", key, "/ve", "/t", "REG_SZ", "/d", value, "/f"], "set")
+}
+
+#[cfg(windows)]
+fn reg_add_named(key: &str, name: &str, value: &str) -> AppResult<()> {
+    reg_run(
+        &["add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"],
+        "set",
+    )
+}
+
+#[cfg(windows)]
+fn reg_key_exists(key: &str) -> bool {
+    reg_command()
+        .args(["query", key])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn reg_default_value_exists(key: &str) -> bool {
+    reg_command()
+        .args(["query", key, "/ve"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn reg_delete_key(key: &str) -> AppResult<()> {
+    reg_run(&["delete", key, "/f"], "delete")
+}
+
+#[cfg(windows)]
+pub fn status() -> AppResult<ContextMenuStatus> {
+    Ok(ContextMenuStatus {
+        supported: true,
+        registered: reg_default_value_exists(BG_CMD_KEY) && reg_default_value_exists(DIR_CMD_KEY),
+        exe_path: current_exe_path()?,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn status() -> AppResult<ContextMenuStatus> {
+    Ok(ContextMenuStatus {
+        supported: false,
+        registered: false,
+        exe_path: current_exe_path().unwrap_or_default(),
+    })
+}
+
+#[cfg(windows)]
+pub fn set_registered(enabled: bool) -> AppResult<ContextMenuStatus> {
+    if enabled {
+        let exe_path = current_exe_path()?;
+        let icon = build_icon_value(&exe_path);
+        let bg_cmd = build_command_value(&exe_path, "%V");
+        let dir_cmd = build_command_value(&exe_path, "%1");
+
+        reg_add_default(BG_KEY, MENU_LABEL)?;
+        reg_add_named(BG_KEY, "Icon", &icon)?;
+        reg_add_default(BG_CMD_KEY, &bg_cmd)?;
+
+        reg_add_default(DIR_KEY, MENU_LABEL)?;
+        reg_add_named(DIR_KEY, "Icon", &icon)?;
+        reg_add_default(DIR_CMD_KEY, &dir_cmd)?;
+    } else {
+        for key in [BG_KEY, DIR_KEY] {
+            if reg_key_exists(key) {
+                reg_delete_key(key)?;
+            }
+        }
+    }
+    status()
+}
+
+#[cfg(not(windows))]
+pub fn set_registered(_enabled: bool) -> AppResult<ContextMenuStatus> {
+    Err(crate::error::AppError::Config(
+        "Windows Explorer context menu is only supported on Windows".to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cwd_strips_explorer_dot_suffix_for_regular_folder() {
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", r"D:\my folder\."])),
+            Some(r"D:\my folder".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_cwd_preserves_drive_root_backslash() {
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", r"D:\."])),
+            Some(r"D:\".to_string())
+        );
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", r"D:\\."])),
+            Some(r"D:\".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_cwd_supports_equals_syntax() {
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", r"--cwd=L:\aisoft\rustcmd\."])),
+            Some(r"L:\aisoft\rustcmd".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_cwd_handles_folder_without_suffix() {
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", r"D:\my folder"])),
+            Some(r"D:\my folder".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_cwd_handles_relative_dot_and_empty_or_missing() {
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", "."])),
+            Some(".".to_string())
+        );
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", ""])),
+            None
+        );
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd", "   "])),
+            None
+        );
+        assert_eq!(parse_cwd_from_args(&args(&["zysecmd.exe"])), None);
+        assert_eq!(
+            parse_cwd_from_args(&args(&[r"C:\--cwd\zysecmd.exe"])),
+            None
+        );
+        assert_eq!(
+            parse_cwd_from_args(&args(&["zysecmd.exe", "--cwd"])),
+            None
+        );
+    }
+
+    #[test]
+    fn build_command_and_icon_values_match_explorer_format() {
+        let exe = r"C:\Users\demo\AppData\Local\zysecmd\zysecmd.exe";
+        assert_eq!(
+            build_command_value(exe, "%V"),
+            r#""C:\Users\demo\AppData\Local\zysecmd\zysecmd.exe" --cwd "%V\.""#
+        );
+        assert_eq!(
+            build_command_value(exe, "%1"),
+            r#""C:\Users\demo\AppData\Local\zysecmd\zysecmd.exe" --cwd "%1\.""#
+        );
+        assert_eq!(
+            build_icon_value(exe),
+            r"C:\Users\demo\AppData\Local\zysecmd\zysecmd.exe,0"
+        );
+    }
+}

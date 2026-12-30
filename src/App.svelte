@@ -154,6 +154,7 @@
   let favoritesOpen = $state(false);
   let favoritesRef = $state<ReturnType<typeof Favorites> | undefined>();
   let settingsOpen = $state(false);
+  let settingsInitialTab = $state<'general' | 'appearance'>('general');
   let settingsRef = $state<ReturnType<typeof Settings> | undefined>();
 
   let pendingClose = $state<PendingClose | null>(null);
@@ -721,11 +722,7 @@
     favoritesOpen = true;
   }
 
-  function toggleSettings() {
-    if (settingsOpen) {
-      closeOverlays(true);
-      return;
-    }
+  function openSettings(tab: 'general' | 'appearance' = 'general') {
     if (!appConfig) {
       showTransientStatus('配置尚未加载，请稍后再试');
       return;
@@ -736,7 +733,16 @@
     historyOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
+    settingsInitialTab = tab;
     settingsOpen = true;
+  }
+
+  function toggleSettings() {
+    if (settingsOpen) {
+      closeOverlays(true);
+      return;
+    }
+    openSettings('general');
   }
 
   function handlePaletteAction(actionId: string) {
@@ -857,12 +863,13 @@
     focusLeaf(tabs[nextIdx].activePaneId);
   }
 
-  function createTab(profileName?: string) {
+  function createTab(profileName?: string, initialCwd = '') {
     const profile = profileName ?? getDefaultProfile();
-    const leaf = createLeaf(profile);
+    const leaf = createLeaf(profile, initialCwd);
+    const tabTitle = initialCwd ? (cwdBasename(initialCwd) || profile) : profile;
     const tab: TabState = {
       id: makeId('tab'),
-      title: profile,
+      title: tabTitle,
       root: leaf,
       activePaneId: leaf.id,
       zoomedPaneId: null,
@@ -1556,6 +1563,8 @@
             warning = `无法加载启动配置 "${bootstrap.layoutName}"，已打开默认终端`;
             createTab(getDefaultProfile());
           }
+        } else if (bootstrap?.initialCwd) {
+          createTab(getDefaultProfile(), bootstrap.initialCwd);
         } else if (windowLabel === 'main') {
           if (restoreSessionMode === 'never') {
             createTab(getDefaultProfile());
@@ -1645,6 +1654,7 @@
           errorMessage = err instanceof Error ? err.message : String(err);
         });
       }}
+      onOpenSettings={(tab) => openSettings(tab ?? 'general')}
     />
   {/if}
 
@@ -1827,6 +1837,7 @@
       bind:this={settingsRef}
       config={appConfig}
       {profiles}
+      initialTab={settingsInitialTab}
       onClose={() => closeOverlays(true)}
       onSaved={(saved) => applyConfig(saved)}
       onHistoryCleared={() => showTransientStatus('已清空全部历史')}

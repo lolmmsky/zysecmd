@@ -23,6 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, Webvi
 pub struct WindowBootstrap {
     pub layout_name: Option<String>,
     pub initial_state: Option<String>,
+    pub initial_cwd: Option<String>,
 }
 
 pub struct AppState {
@@ -291,13 +292,28 @@ pub fn window_take_bootstrap(
     state.window_bootstrap.lock().remove(window.label())
 }
 
+#[tauri::command]
+pub async fn context_menu_status() -> AppResult<crate::context_menu::ContextMenuStatus> {
+    tauri::async_runtime::spawn_blocking(crate::context_menu::status)
+        .await
+        .map_err(|e| AppError::Config(format!("failed to check context menu status: {e}")))?
+}
+
+#[tauri::command]
+pub async fn context_menu_set(enabled: bool) -> AppResult<crate::context_menu::ContextMenuStatus> {
+    tauri::async_runtime::spawn_blocking(move || crate::context_menu::set_registered(enabled))
+        .await
+        .map_err(|e| AppError::Config(format!("failed to update context menu: {e}")))?
+}
+
 pub fn create_app_window(
     app: &AppHandle,
     layout_name: Option<String>,
     initial_state: Option<String>,
+    initial_cwd: Option<String>,
 ) -> AppResult<()> {
     let label = format!("win-{}", uuid::Uuid::new_v4().simple());
-    let has_bootstrap = layout_name.is_some() || initial_state.is_some();
+    let has_bootstrap = layout_name.is_some() || initial_state.is_some() || initial_cwd.is_some();
 
     if has_bootstrap {
         if let Some(state) = app.try_state::<AppState>() {
@@ -306,6 +322,7 @@ pub fn create_app_window(
                 WindowBootstrap {
                     layout_name,
                     initial_state,
+                    initial_cwd,
                 },
             );
         }
@@ -348,8 +365,9 @@ pub async fn window_new(
     app: AppHandle,
     layout_name: Option<String>,
     initial_state: Option<String>,
+    initial_cwd: Option<String>,
 ) -> AppResult<()> {
-    create_app_window(&app, layout_name, initial_state)
+    create_app_window(&app, layout_name, initial_state, initial_cwd)
 }
 
 fn persist_shell_event(

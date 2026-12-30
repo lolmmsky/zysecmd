@@ -3,8 +3,11 @@
   import {
     configOpenFile,
     configUpdate,
+    contextMenuSet,
+    contextMenuStatus,
     historyClear,
     type AppConfig,
+    type ContextMenuStatus,
     type CursorStyle,
     type RestoreSessionMode,
     type ShellProfile,
@@ -26,12 +29,14 @@
   interface Props {
     config: AppConfig;
     profiles: ShellProfile[];
+    initialTab?: SettingsTab;
     onClose: () => void;
     onSaved?: (saved: AppConfig) => void;
     onHistoryCleared?: () => void;
   }
 
-  let { config, profiles, onClose, onSaved, onHistoryCleared }: Props = $props();
+  let { config, profiles, initialTab = 'general', onClose, onSaved, onHistoryCleared }: Props =
+    $props();
 
   function cloneConfig(src: AppConfig): AppConfig {
     return {
@@ -57,12 +62,22 @@
     return config.history.ignore_patterns.join('\n');
   }
 
-  let activeTab = $state<SettingsTab>('general');
+  function makeInitialTab(): SettingsTab {
+    return initialTab;
+  }
+
+  let activeTab = $state<SettingsTab>(makeInitialTab());
   let draft = $state<AppConfig>(makeInitialDraft());
   let ignorePatternsText = $state(makeInitialIgnorePatterns());
   let saving = $state(false);
   let errorMsg = $state<string | null>(null);
   let infoMsg = $state<string | null>(null);
+
+  let contextMenu = $state<ContextMenuStatus | null>(null);
+  let contextMenuLoading = $state(false);
+  let contextMenuBusy = $state(false);
+  let contextMenuError = $state<string | null>(null);
+  let contextMenuSuccess = $state<string | null>(null);
 
   let confirmClearHistory = $state(false);
   let clearingHistory = $state(false);
@@ -136,7 +151,40 @@
 
   onMount(() => {
     modalEl?.focus();
+    void loadContextMenuStatus();
   });
+
+  async function loadContextMenuStatus() {
+    contextMenuLoading = true;
+    contextMenuError = null;
+    try {
+      contextMenu = await contextMenuStatus();
+    } catch (err) {
+      contextMenuError = err instanceof Error ? err.message : String(err);
+    } finally {
+      contextMenuLoading = false;
+    }
+  }
+
+  async function handleToggleContextMenu(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const desired = input.checked;
+    contextMenuBusy = true;
+    contextMenuError = null;
+    contextMenuSuccess = null;
+    try {
+      const updated = await contextMenuSet(desired);
+      contextMenu = updated;
+      contextMenuSuccess = updated.registered
+        ? '已注册「在此处打开 zysecmd」右键菜单（仅当前用户，无需管理员权限）'
+        : '已移除「在此处打开 zysecmd」右键菜单';
+    } catch (err) {
+      input.checked = contextMenu?.registered ?? false;
+      contextMenuError = err instanceof Error ? err.message : String(err);
+    } finally {
+      contextMenuBusy = false;
+    }
+  }
 
   function clearFeedback() {
     errorMsg = null;
@@ -460,6 +508,36 @@
                 bind:value={draft.general.notify_after_secs}
               />
             </label>
+
+            <div class="context-menu-card">
+              <div class="context-menu-header">
+                <span class="field-label">资源管理器右键菜单</span>
+                {#if contextMenuLoading}
+                  <span class="muted small-text">检查中...</span>
+                {:else if contextMenu && !contextMenu.supported}
+                  <span class="muted small-text">仅 Windows 支持</span>
+                {/if}
+              </div>
+              <label class="toggle-field">
+                <input
+                  type="checkbox"
+                  checked={contextMenu?.registered ?? false}
+                  disabled={contextMenuLoading || contextMenuBusy || !contextMenu?.supported}
+                  onchange={(e) => void handleToggleContextMenu(e)}
+                />
+                <span>在文件夹和背景右键菜单中添加「在此处打开 zysecmd」（无需管理员权限）</span>
+              </label>
+              {#if contextMenu?.supported && contextMenu.exePath}
+                <div class="context-menu-path muted mono" title={contextMenu.exePath}>
+                  程序路径：{contextMenu.exePath}
+                </div>
+              {/if}
+              {#if contextMenuError}
+                <div class="inline-error">{contextMenuError}</div>
+              {:else if contextMenuSuccess}
+                <div class="inline-success">{contextMenuSuccess}</div>
+              {/if}
+            </div>
           </div>
         {:else if activeTab === 'appearance'}
           <div class="section-group">
@@ -1133,6 +1211,34 @@
   .config-file-desc {
     font-size: 12.5px;
     color: var(--fg-muted);
+  }
+
+  .context-menu-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background-color: var(--bg-chrome);
+  }
+
+  .context-menu-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .small-text {
+    font-size: 11.5px;
+  }
+
+  .context-menu-path {
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .kv-editor {

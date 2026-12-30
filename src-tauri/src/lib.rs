@@ -1,4 +1,5 @@
 pub mod config;
+pub mod context_menu;
 pub mod error;
 pub mod ipc;
 pub mod pty;
@@ -143,11 +144,24 @@ pub fn run() {
     if let Err(err) = history_store.prune(initial_cfg.history.retention_days, now_unix_ms()) {
         tracing::warn!("failed to prune command_runs: {err}");
     }
+    let initial_args: Vec<String> = std::env::args().collect();
+    let mut initial_bootstrap = HashMap::<String, WindowBootstrap>::new();
+    if let Some(cwd) = context_menu::parse_cwd_from_args(&initial_args) {
+        tracing::info!("initial launch cwd from CLI: {cwd}");
+        initial_bootstrap.insert(
+            "main".to_string(),
+            WindowBootstrap {
+                layout_name: None,
+                initial_state: None,
+                initial_cwd: Some(cwd),
+            },
+        );
+    }
     let app_state = AppState {
         pty_manager: Arc::new(PtyManager::new(scripts)),
         profiles: Arc::new(RwLock::new(initial_cfg.profiles)),
         data_dir,
-        window_bootstrap: Mutex::new(HashMap::<String, WindowBootstrap>::new()),
+        window_bootstrap: Mutex::new(initial_bootstrap),
         history_store,
         dir_store,
         favorites_store,
@@ -160,10 +174,11 @@ pub fn run() {
     let watcher_handles = app_state.handles();
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let initial_cwd = context_menu::parse_cwd_from_args(&argv);
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(err) = ipc::create_app_window(&handle, None, None) {
+                if let Err(err) = ipc::create_app_window(&handle, None, None, initial_cwd) {
                     tracing::error!("failed to open window on secondary launch: {err}");
                 }
             });
@@ -204,6 +219,8 @@ pub fn run() {
             ipc::config_open_file,
             ipc::open_external,
             ipc::window_take_bootstrap,
+            ipc::context_menu_status,
+            ipc::context_menu_set,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");

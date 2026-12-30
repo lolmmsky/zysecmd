@@ -12,6 +12,7 @@
     onRenameDone?: () => void;
     onNewTab: (profile?: string) => void;
     onNewWindow: () => void;
+    onOpenSettings?: (tab?: 'general' | 'appearance') => void;
   }
 
   let {
@@ -24,6 +25,7 @@
     onRenameDone,
     onNewTab,
     onNewWindow,
+    onOpenSettings,
   }: Props = $props();
 
   let editingTabId = $state<string | null>(null);
@@ -224,6 +226,22 @@
       ▾
     </button>
   </div>
+
+  <div class="tab-bar-actions">
+    <button
+      type="button"
+      class="icon-btn settings-btn"
+      title="设置与主题 (Ctrl+,)"
+      aria-label="设置与主题"
+      onclick={() => {
+        closeMenu();
+        onOpenSettings?.('general');
+      }}
+    >
+      <span class="settings-icon" aria-hidden="true">⚙</span>
+      <span class="settings-label">主题/设置</span>
+    </button>
+  </div>
 </header>
 
 {#if menuOpen}
@@ -264,6 +282,33 @@
     >
       <span class="menu-item-name">新建窗口</span>
       <span class="menu-item-hint">Ctrl+Shift+N</span>
+    </button>
+
+    <div class="menu-separator" role="separator"></div>
+
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      onclick={() => {
+        closeMenu();
+        onOpenSettings?.('appearance');
+      }}
+    >
+      <span class="menu-item-name">外观与主题</span>
+    </button>
+
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
+      onclick={() => {
+        closeMenu();
+        onOpenSettings?.('general');
+      }}
+    >
+      <span class="menu-item-name">设置</span>
+      <span class="menu-item-hint">Ctrl+,</span>
     </button>
   </div>
 {/if}
@@ -387,6 +432,32 @@
     gap: 1px;
     padding: 0 6px;
     flex: 0 0 auto;
+  }
+
+  .tab-bar-actions {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    margin-left: auto;
+    padding: 0 8px;
+  }
+
+  .settings-btn {
+    gap: 4px;
+    padding: 0 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .settings-icon {
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .settings-label {
+    font-size: 11.5px;
+    line-height: 1;
   }
 
   .icon-btn {
