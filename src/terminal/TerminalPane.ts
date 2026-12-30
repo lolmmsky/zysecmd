@@ -4,9 +4,19 @@ import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { Terminal, type IDisposable } from '@xterm/xterm';
+import { Terminal, type IDisposable, type IMarker } from '@xterm/xterm';
 import type { UnlistenFn } from '@tauri-apps/api/event';
-import { onCwd, onPtyExit, ptyKill, ptyResize, ptySpawn, ptyWrite } from '../ipc';
+import {
+  historyRecordBestEffort,
+  onCwd,
+  onPromptReady,
+  onPtyExit,
+  ptyKill,
+  ptyResize,
+  ptySpawn,
+  ptyWrite,
+} from '../ipc';
+import { CmdLineCapture } from './cmdCapture';
 
 const RESIZE_DEBOUNCE_MS = 50;
 const MAX_PTY_DIM = 32767;
@@ -21,6 +31,7 @@ function clampRows(rows: number): number {
 
 export interface TerminalPaneOptions {
   profile: string;
+  isCmdShell?: boolean;
   cwd?: string | null;
   hostEl?: HTMLElement;
   autoFocus?: boolean;
@@ -37,6 +48,9 @@ export class TerminalPane {
   readonly hostEl: HTMLElement;
 
   private readonly options: TerminalPaneOptions;
+  private readonly profileName: string;
+  private readonly isCmdShell: boolean;
+  private readonly cmdCapture: CmdLineCapture | null;
   private webglAddon: WebglAddon | null = null;
   private webglFailed = false;
   private resizeObserver: ResizeObserver | null = null;
@@ -44,12 +58,17 @@ export class TerminalPane {
   private syncRaf: number | null = null;
   private dataDisposable: IDisposable | null = null;
   private scrollDisposable: IDisposable | null = null;
+  private osc133Disposable: IDisposable | null = null;
+  private promptMarker: IMarker | null = null;
+  private sawOsc133B = false;
   private unlistenExit: UnlistenFn | null = null;
   private unlistenCwd: UnlistenFn | null = null;
+  private unlistenPromptReady: UnlistenFn | null = null;
 
-  private writeQueue: Uint8Array[] = [];
+  private writeQueue: Array<Uint8Array | (() => void)> = [];
   private writing = false;
   private paneId: string | null = null;
+  private currentCwd: string | null;
   private lastCols = 0;
   private lastRows = 0;
   private lastViewportY = 0;
@@ -62,6 +81,10 @@ export class TerminalPane {
 
   constructor(options: TerminalPaneOptions) {
     this.options = options;
+    this.profileName = options.profile;
+    this.isCmdShell = options.isCmdShell ?? false;
+    this.cmdCapture = this.isCmdShell ? new CmdLineCapture() : null;
+    this.currentCwd = options.cwd ?? null;
     if (options.hostEl) {
       this.hostEl = options.hostEl;
     } else {
@@ -164,12 +187,51 @@ export class TerminalPane {
       const initialCols = clampCols(this.term.cols);
       const initialRows = clampRows(this.term.rows);
 
+      if (this.cmdCapture) {
+        this.osc133Disposable = this.term.parser.registerOscHandler(133, (data) => {
+          if (this.disposed || !this.cmdCapture) return true;
+          if (data === 'A') {
+            this.sawOsc133B = false;
+            this.cmdCapture.onOutputClearedOrCommandStart();
+            this.clearPromptMarker();
+          } else if (data === 'B') {
+            this.sawOsc133B = true;
+            this.capturePromptReadyCursor();
+          } else if (data === 'C') {
+            this.cmdCapture.onOutputClearedOrCommandStart();
+            this.clearPromptMarker();
+          }
+          return true;
+        });
+      }
+
       this.dataDisposable = this.term.onData((data) => {
-        if (this.paneId && !this.disposed) {
-          void ptyWrite(this.paneId, data).catch((err) => {
-            console.error('Failed to write to PTY:', err);
-          });
+        if (!this.paneId || this.disposed) return;
+
+        if (this.cmdCapture) {
+          if (data.includes('\x03')) {
+            this.cmdCapture.onOutputClearedOrCommandStart();
+            this.clearPromptMarker();
+          } else if (data.includes('\r') && this.cmdCapture.isReady()) {
+            const lineY = this.promptMarker ? this.promptMarker.line : undefined;
+            const command = this.cmdCapture.extractCommandFromColumn(
+              (y, colX) => this.readLogicalLineFromColumn(y, colX),
+              lineY,
+            );
+            this.clearPromptMarker();
+            if (command !== null) {
+              void historyRecordBestEffort({
+                command,
+                cwd: this.currentCwd,
+                shell: this.profileName,
+              }).catch(() => {});
+            }
+          }
         }
+
+        void ptyWrite(this.paneId, data).catch((err) => {
+          console.error('Failed to write to PTY:', err);
+        });
       });
 
       this.scrollDisposable = this.term.onScroll((viewportY) => {
@@ -197,6 +259,7 @@ export class TerminalPane {
 
       const unlistenCwd = await onCwd((event) => {
         if (!this.disposed && this.paneId !== null && event.paneId === this.paneId) {
+          this.currentCwd = event.cwd;
           this.options.onCwd?.(event.cwd);
         }
       });
@@ -205,6 +268,27 @@ export class TerminalPane {
         return;
       }
       this.unlistenCwd = unlistenCwd;
+
+      if (this.cmdCapture) {
+        const unlistenPromptReady = await onPromptReady((event) => {
+          if (
+            !this.disposed &&
+            this.cmdCapture &&
+            this.paneId !== null &&
+            event.paneId === this.paneId
+          ) {
+            this.enqueueAfterWrites(() => {
+              if (this.disposed || !this.cmdCapture || this.sawOsc133B) return;
+              this.capturePromptReadyCursor();
+            });
+          }
+        });
+        if (this.disposed) {
+          unlistenPromptReady();
+          return;
+        }
+        this.unlistenPromptReady = unlistenPromptReady;
+      }
 
       const result = await ptySpawn(
         this.options.profile,
@@ -308,6 +392,29 @@ export class TerminalPane {
     return this.paneId;
   }
 
+  getCwd(): string | null {
+    return this.currentCwd;
+  }
+
+  getProfileName(): string {
+    return this.profileName;
+  }
+
+  isCmd(): boolean {
+    return this.isCmdShell;
+  }
+
+  sendInput(text: string): void {
+    if (this.disposed || !this.paneId || text.length === 0) return;
+    if (this.cmdCapture && (text.includes('\r') || text.includes('\x03'))) {
+      this.cmdCapture.onOutputClearedOrCommandStart();
+      this.clearPromptMarker();
+    }
+    void ptyWrite(this.paneId, text).catch((err) => {
+      console.error('Failed to write to PTY:', err);
+    });
+  }
+
   syncSize(): void {
     if (this.disposed || !this.hasVisibleSize()) return;
     if (this.resizeTimer !== null) {
@@ -360,11 +467,19 @@ export class TerminalPane {
     this.scrollDisposable?.dispose();
     this.scrollDisposable = null;
 
+    this.osc133Disposable?.dispose();
+    this.osc133Disposable = null;
+
+    this.clearPromptMarker();
+
     this.unlistenExit?.();
     this.unlistenExit = null;
 
     this.unlistenCwd?.();
     this.unlistenCwd = null;
+
+    this.unlistenPromptReady?.();
+    this.unlistenPromptReady = null;
 
     this.writeQueue.length = 0;
     this.writing = false;
@@ -483,6 +598,45 @@ export class TerminalPane {
     }, RESIZE_DEBOUNCE_MS);
   }
 
+  private clearPromptMarker(): void {
+    this.promptMarker?.dispose();
+    this.promptMarker = null;
+  }
+
+  private capturePromptReadyCursor(): void {
+    if (this.disposed || !this.cmdCapture) return;
+    const buf = this.term.buffer.active;
+    const lineY = buf.baseY + buf.cursorY;
+    const colX = buf.cursorX;
+    this.clearPromptMarker();
+    this.promptMarker = this.term.registerMarker(0) ?? null;
+    this.cmdCapture.onPromptReady(lineY, colX);
+  }
+
+  private readLogicalLineFromColumn(startY: number, startCol: number): string {
+    const buf = this.term.buffer.active;
+    const parts: string[] = [];
+    let y = startY;
+    let isFirst = true;
+
+    while (true) {
+      const current = buf.getLine(y);
+      if (!current) break;
+      const next = buf.getLine(y + 1);
+      const continues = Boolean(next?.isWrapped);
+      parts.push(
+        isFirst
+          ? current.translateToString(!continues, startCol)
+          : current.translateToString(!continues),
+      );
+      if (!continues) break;
+      isFirst = false;
+      y += 1;
+    }
+
+    return parts.join('');
+  }
+
   private enqueueWrite(bytes: Uint8Array): void {
     if (this.disposed || bytes.byteLength === 0) return;
     this.writeQueue.push(bytes);
@@ -491,22 +645,33 @@ export class TerminalPane {
     }
   }
 
+  private enqueueAfterWrites(fn: () => void): void {
+    if (this.disposed) return;
+    if (!this.writing && this.writeQueue.length === 0) {
+      fn();
+      return;
+    }
+    this.writeQueue.push(fn);
+  }
+
   private drainWriteQueue(): void {
-    if (this.disposed) {
-      this.writeQueue.length = 0;
-      this.writing = false;
+    while (!this.disposed) {
+      const next = this.writeQueue.shift();
+      if (!next) {
+        this.writing = false;
+        return;
+      }
+      if (typeof next === 'function') {
+        next();
+        continue;
+      }
+      this.writing = true;
+      this.term.write(next, () => {
+        this.drainWriteQueue();
+      });
       return;
     }
-
-    const next = this.writeQueue.shift();
-    if (!next) {
-      this.writing = false;
-      return;
-    }
-
-    this.writing = true;
-    this.term.write(next, () => {
-      this.drainWriteQueue();
-    });
+    this.writeQueue.length = 0;
+    this.writing = false;
   }
 }

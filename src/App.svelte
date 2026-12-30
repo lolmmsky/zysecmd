@@ -1,11 +1,19 @@
 <script lang="ts">
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { profilesList, ptyHasChildProcess, windowNew, type ShellProfile } from './ipc';
+  import {
+    historyRecordBestEffort,
+    profilesList,
+    ptyHasChildProcess,
+    windowNew,
+    type ShellProfile,
+  } from './ipc';
   import { resolveAction } from './keymap';
   import PaneView from './layout/PaneView.svelte';
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
+  import DirJump from './overlays/DirJump.svelte';
+  import HistorySearch from './overlays/HistorySearch.svelte';
   import {
     adjustActiveSplit,
     closeLeaf,
@@ -55,6 +63,8 @@
     'copy_or_copy_block',
     'paste',
     'find',
+    'history_search',
+    'dir_jump',
   ]);
 
   let profiles = $state<ShellProfile[]>([]);
@@ -68,6 +78,9 @@
   let searchQuery = $state('');
   let searchMatchFound = $state<boolean | null>(null);
   let searchInputEl = $state<HTMLInputElement | undefined>();
+
+  let historyOpen = $state(false);
+  let dirJumpOpen = $state(false);
 
   let pendingClose = $state<PendingClose | null>(null);
 
@@ -99,6 +112,15 @@
     return profiles.find((p) => p.name === 'cmd')?.name ?? profiles[0]?.name ?? 'cmd';
   }
 
+  function isCmdProfile(profileName: string): boolean {
+    const profile = profiles.find((p) => p.name === profileName);
+    if (!profile) {
+      return profileName.trim().toLowerCase() === 'cmd';
+    }
+    const base = profile.command.split(/[\\/]/).pop()?.toLowerCase() ?? profile.command.toLowerCase();
+    return base === 'cmd' || base === 'cmd.exe';
+  }
+
   function cwdBasename(cwd: string): string {
     const trimmed = cwd.trim().replace(/[\\/]+$/, '');
     if (!trimmed) return cwd.trim();
@@ -120,16 +142,17 @@
   }
 
   function handleLeafCwd(leafId: string, cwd: string) {
+    const syncedCwd = paneMap.get(leafId)?.getCwd() ?? cwd;
     for (let i = 0; i < tabs.length; i += 1) {
       const tab = tabs[i];
       const leaf = findLeaf(tab.root, leafId);
       if (!leaf) continue;
 
-      const nextRoot = updateLeafCwd(tab.root, leafId, cwd);
+      const nextRoot = updateLeafCwd(tab.root, leafId, syncedCwd);
       const shouldUpdateTitle =
         tab.activePaneId === leafId && !customTitles.has(tab.id);
       const nextTitle = shouldUpdateTitle
-        ? cwdBasename(cwd) || leaf.profile
+        ? cwdBasename(syncedCwd) || leaf.profile
         : tab.title;
 
       if (nextRoot !== tab.root || nextTitle !== tab.title) {
@@ -143,6 +166,7 @@
     const leafId = makeId('leaf');
     const pane = new TerminalPane({
       profile,
+      isCmdShell: isCmdProfile(profile),
       cwd: cwd || null,
       autoFocus: false,
       onWarning: (msg) => {
@@ -229,7 +253,14 @@
           pane.notifyAttached();
         }
 
-        if (activeTab && activeTab.activePaneId === leafId && !searchOpen && !pendingClose) {
+        if (
+          activeTab &&
+          activeTab.activePaneId === leafId &&
+          !searchOpen &&
+          !historyOpen &&
+          !dirJumpOpen &&
+          !pendingClose
+        ) {
           focusLeaf(leafId);
         }
 
@@ -267,10 +298,61 @@
   }
 
   async function openSearch() {
+    closeOverlays(false);
     searchOpen = true;
     await tick();
     searchInputEl?.focus();
     searchInputEl?.select();
+  }
+
+  function closeOverlays(refocus = true) {
+    historyOpen = false;
+    dirJumpOpen = false;
+    if (refocus && activeTab) {
+      focusLeaf(activeTab.activePaneId);
+    }
+  }
+
+  function toggleHistorySearch() {
+    if (historyOpen) {
+      closeOverlays(true);
+      return;
+    }
+    closeSearch(false);
+    dirJumpOpen = false;
+    historyOpen = true;
+  }
+
+  function toggleDirJump() {
+    if (dirJumpOpen) {
+      closeOverlays(true);
+      return;
+    }
+    closeSearch(false);
+    historyOpen = false;
+    dirJumpOpen = true;
+  }
+
+  function handleHistorySelect(command: string, execute: boolean) {
+    const pane = getActivePane();
+    closeOverlays(true);
+    if (!pane) return;
+    const text = execute ? `${command}\r` : command;
+    pane.sendInput(text);
+    if (execute && pane.isCmd()) {
+      void historyRecordBestEffort({
+        command,
+        cwd: pane.getCwd(),
+        shell: pane.getProfileName(),
+      }).catch(() => {});
+    }
+  }
+
+  function handleDirSelect(cdCommand: string) {
+    const pane = getActivePane();
+    closeOverlays(true);
+    if (!pane) return;
+    pane.sendInput(cdCommand);
   }
 
   function runSearch(direction: 'next' | 'prev', incremental = false) {
@@ -671,6 +753,14 @@
       void openSearch();
       return true;
     }
+    if (action === 'history_search') {
+      toggleHistorySearch();
+      return true;
+    }
+    if (action === 'dir_jump') {
+      toggleDirJump();
+      return true;
+    }
     return false;
   }
 
@@ -680,8 +770,7 @@
       e.key === 'F5' ||
       (e.ctrlKey && !e.altKey && !e.metaKey && keyLower === 'r')
     ) {
-      // Prevent WebView2 from reloading the page and destroying live terminals,
-      // while letting Ctrl+R propagate to xterm/shell until Task 9 handles it.
+      // Prevent WebView2 from reloading the page and destroying live terminals.
       e.preventDefault();
     }
 
@@ -694,15 +783,29 @@
       return;
     }
 
+    if ((historyOpen || dirJumpOpen) && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeOverlays(true);
+      return;
+    }
+
     const action = resolveAction(e, {}, true);
     if (!action || !HANDLED_ACTIONS.has(action)) return;
 
     if (isUiEditable(e.target)) {
-      if (action === 'find' && searchOpen) {
+      if (
+        (action === 'find' && searchOpen) ||
+        ((action === 'history_search' || action === 'dir_jump') && (historyOpen || dirJumpOpen))
+      ) {
         e.preventDefault();
         e.stopPropagation();
-        searchInputEl?.focus();
-        searchInputEl?.select();
+        if (action === 'find') {
+          searchInputEl?.focus();
+          searchInputEl?.select();
+        } else {
+          dispatchAction(action);
+        }
       }
       return;
     }
@@ -875,6 +978,22 @@
       profile={activeLeaf.profile}
       visible={showStatusBar}
       zoomed={activeTab?.zoomedPaneId !== null && activeTab?.zoomedPaneId !== undefined}
+    />
+  {/if}
+
+  {#if historyOpen && activeLeaf}
+    <HistorySearch
+      cwd={activeLeaf.cwd || null}
+      onClose={() => closeOverlays(true)}
+      onSelect={handleHistorySelect}
+    />
+  {/if}
+
+  {#if dirJumpOpen && activeLeaf}
+    <DirJump
+      profileName={activeLeaf.profile}
+      onClose={() => closeOverlays(true)}
+      onSelect={handleDirSelect}
     />
   {/if}
 

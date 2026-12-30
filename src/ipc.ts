@@ -40,6 +40,22 @@ export interface PtyExitEvent {
   exitCode: number | null;
 }
 
+export interface HistoryHit {
+  command: string;
+  runCount: number;
+  failCount: number;
+  lastUsed: number;
+  lastCwd: string | null;
+  score: number;
+}
+
+export interface DirHit {
+  path: string;
+  visitCount: number;
+  lastVisit: number;
+  score: number;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -98,6 +114,48 @@ export async function windowNew(opts?: {
   return invoke<void>('window_new', {
     layoutName: opts?.layoutName ?? null,
     initialState: opts?.initialState ?? null,
+  });
+}
+
+export async function historyRecordBestEffort(params: {
+  command: string;
+  cwd: string | null;
+  shell: string;
+}): Promise<void> {
+  return invoke<void>('history_record_best_effort', {
+    command: params.command,
+    cwd: params.cwd,
+    shell: params.shell,
+  });
+}
+
+export async function historySearch(params: {
+  query: string;
+  cwd: string | null;
+  limit: number;
+}): Promise<HistoryHit[]> {
+  return invoke<HistoryHit[]>('history_search', {
+    query: params.query,
+    cwd: params.cwd,
+    limit: params.limit,
+  });
+}
+
+export async function historyDelete(command: string): Promise<void> {
+  return invoke<void>('history_delete', { command });
+}
+
+export async function historyClear(): Promise<void> {
+  return invoke<void>('history_clear');
+}
+
+export async function dirsSearch(params: {
+  query: string;
+  limit: number;
+}): Promise<DirHit[]> {
+  return invoke<DirHit[]>('dirs_search', {
+    query: params.query,
+    limit: params.limit,
   });
 }
 

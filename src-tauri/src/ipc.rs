@@ -1,7 +1,8 @@
 use crate::error::{AppError, AppResult};
 use crate::pty::manager::{PtyManager, SpawnResult};
 use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEvent};
-use crate::shell::ShellProfile;
+use crate::shell::{ShellKind, ShellProfile};
+use crate::store::{now_unix_ms, DirHit, DirStore, HistoryHit, HistoryStore, PrivacyFilter};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -22,6 +23,9 @@ pub struct AppState {
     pub profiles: RwLock<Vec<ShellProfile>>,
     pub data_dir: PathBuf,
     pub window_bootstrap: Mutex<HashMap<String, WindowBootstrap>>,
+    pub history_store: HistoryStore,
+    pub dir_store: DirStore,
+    pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,7 +88,11 @@ pub fn pty_spawn(
     let data_sink: DataSink =
         Arc::new(move |chunk: Vec<u8>| on_data.send(InvokeResponseBody::Raw(chunk)).is_ok());
 
+    let history_store = state.history_store.clone();
+    let dir_store = state.dir_store.clone();
+    let privacy_filter = Arc::clone(&state.privacy_filter);
     let event_sink: EventSink = Arc::new(move |ctx: SessionEventCtx| {
+        persist_shell_event(&history_store, &dir_store, &privacy_filter, &ctx);
         emit_shell_event(&app, ctx);
     });
 
@@ -130,6 +138,55 @@ pub fn pty_has_child_process(state: State<'_, AppState>, pane_id: String) -> boo
 #[tauri::command]
 pub fn profiles_list(state: State<'_, AppState>) -> Vec<ShellProfile> {
     state.profiles.read().clone()
+}
+
+#[tauri::command]
+pub fn history_record_best_effort(
+    state: State<'_, AppState>,
+    command: String,
+    cwd: Option<String>,
+    shell: String,
+) -> AppResult<()> {
+    let filter = state.privacy_filter.read();
+    let _ = state.history_store.record_run(
+        &command,
+        cwd.as_deref(),
+        &shell,
+        None,
+        now_unix_ms(),
+        None,
+        &filter,
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn history_search(
+    state: State<'_, AppState>,
+    query: String,
+    cwd: Option<String>,
+    limit: usize,
+) -> AppResult<Vec<HistoryHit>> {
+    state.history_store.search(&query, cwd.as_deref(), limit)
+}
+
+#[tauri::command]
+pub fn history_delete(state: State<'_, AppState>, command: String) -> AppResult<()> {
+    state.history_store.delete(&command)
+}
+
+#[tauri::command]
+pub fn history_clear(state: State<'_, AppState>) -> AppResult<()> {
+    state.history_store.clear()
+}
+
+#[tauri::command]
+pub fn dirs_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: usize,
+) -> AppResult<Vec<DirHit>> {
+    state.dir_store.search(&query, limit)
 }
 
 pub fn create_app_window(
@@ -191,6 +248,41 @@ pub async fn window_new(
     initial_state: Option<String>,
 ) -> AppResult<()> {
     create_app_window(&app, layout_name, initial_state)
+}
+
+fn persist_shell_event(
+    history_store: &HistoryStore,
+    dir_store: &DirStore,
+    privacy_filter: &RwLock<PrivacyFilter>,
+    ctx: &SessionEventCtx,
+) {
+    match &ctx.event {
+        ShellLifecycleEvent::Cwd(cwd) => {
+            if let Err(err) = dir_store.record_visit(cwd, now_unix_ms()) {
+                tracing::warn!("failed to record dir visit '{cwd}': {err}");
+            }
+        }
+        ShellLifecycleEvent::CommandEnd {
+            exit_code,
+            duration_ms,
+            command: Some(cmd),
+        } if ctx.shell_kind != ShellKind::Cmd => {
+            let started_at = now_unix_ms().saturating_sub(duration_ms.unwrap_or(0).max(0));
+            let filter = privacy_filter.read();
+            if let Err(err) = history_store.record_run(
+                cmd,
+                ctx.cwd.as_deref(),
+                &ctx.shell_name,
+                *exit_code,
+                started_at,
+                *duration_ms,
+                &filter,
+            ) {
+                tracing::warn!("failed to record command run: {err}");
+            }
+        }
+        _ => {}
+    }
 }
 
 fn emit_shell_event(app: &AppHandle, ctx: SessionEventCtx) {

@@ -7,6 +7,7 @@ pub mod store;
 use crate::ipc::{AppState, WindowBootstrap};
 use crate::pty::manager::PtyManager;
 use crate::shell::{detect_profiles, materialize_scripts};
+use crate::store::{now_unix_ms, Db, DirStore, HistoryStore, PrivacyFilter};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,12 +26,22 @@ pub fn run() {
     let data_dir = resolve_data_dir();
     let scripts = materialize_scripts(&data_dir)
         .expect("failed to materialize shell integration scripts");
+    let db = Db::open(&data_dir.join("data.db")).expect("failed to open sqlite database");
+    let history_store = HistoryStore::new(db.clone());
+    let dir_store = DirStore::new(db);
+    let privacy_filter = PrivacyFilter::default_filter();
+    if let Err(err) = history_store.prune(180, now_unix_ms()) {
+        tracing::warn!("failed to prune command_runs: {err}");
+    }
     let profiles = detect_profiles();
     let app_state = AppState {
         pty_manager: Arc::new(PtyManager::new(scripts)),
         profiles: RwLock::new(profiles),
         data_dir,
         window_bootstrap: Mutex::new(HashMap::<String, WindowBootstrap>::new()),
+        history_store,
+        dir_store,
+        privacy_filter: Arc::new(RwLock::new(privacy_filter)),
     };
 
     let app = tauri::Builder::default()
@@ -57,6 +68,11 @@ pub fn run() {
             ipc::pty_has_child_process,
             ipc::profiles_list,
             ipc::window_new,
+            ipc::history_record_best_effort,
+            ipc::history_search,
+            ipc::history_delete,
+            ipc::history_clear,
+            ipc::dirs_search,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");
