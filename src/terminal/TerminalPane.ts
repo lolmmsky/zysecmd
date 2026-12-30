@@ -9,6 +9,15 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import { onPtyExit, ptyKill, ptyResize, ptySpawn, ptyWrite } from '../ipc';
 
 const RESIZE_DEBOUNCE_MS = 50;
+const MAX_PTY_DIM = 32767;
+
+function clampCols(cols: number): number {
+  return Math.min(MAX_PTY_DIM, Math.max(2, cols));
+}
+
+function clampRows(rows: number): number {
+  return Math.min(MAX_PTY_DIM, Math.max(1, rows));
+}
 
 export interface TerminalPaneOptions {
   profile: string;
@@ -23,6 +32,7 @@ export class TerminalPane {
   readonly searchAddon: SearchAddon;
 
   private readonly options: TerminalPaneOptions;
+  private container: HTMLElement | null = null;
   private webglAddon: WebglAddon | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -86,61 +96,74 @@ export class TerminalPane {
   async mount(container: HTMLElement): Promise<void> {
     if (this.disposed) return;
 
-    this.term.open(container);
-    this.loadWebglAddon();
-
+    this.container = container;
     try {
-      this.fitAddon.fit();
-    } catch {
-      // Container may briefly have zero dimensions before layout completes.
-    }
+      this.term.open(container);
+      this.loadWebglAddon();
 
-    this.lastCols = Math.max(2, this.term.cols);
-    this.lastRows = Math.max(1, this.term.rows);
-
-    this.dataDisposable = this.term.onData((data) => {
-      if (this.paneId && !this.disposed) {
-        void ptyWrite(this.paneId, data).catch((err) => {
-          console.error('Failed to write to PTY:', err);
-        });
+      if (this.hasVisibleSize()) {
+        try {
+          this.fitAddon.fit();
+        } catch {
+          // Container may briefly fail to measure before layout completes.
+        }
       }
-    });
 
-    this.resizeObserver = new ResizeObserver(() => {
-      this.scheduleResize();
-    });
-    this.resizeObserver.observe(container);
+      const initialCols = clampCols(this.term.cols);
+      const initialRows = clampRows(this.term.rows);
 
-    const unlisten = await onPtyExit((event) => {
-      if (!this.disposed && this.paneId !== null && event.paneId === this.paneId) {
-        this.options.onExit?.(event.exitCode);
+      this.dataDisposable = this.term.onData((data) => {
+        if (this.paneId && !this.disposed) {
+          void ptyWrite(this.paneId, data).catch((err) => {
+            console.error('Failed to write to PTY:', err);
+          });
+        }
+      });
+
+      this.resizeObserver = new ResizeObserver(() => {
+        this.scheduleResize();
+      });
+      this.resizeObserver.observe(container);
+
+      const unlisten = await onPtyExit((event) => {
+        if (!this.disposed && this.paneId !== null && event.paneId === this.paneId) {
+          this.options.onExit?.(event.exitCode);
+        }
+      });
+      if (this.disposed) {
+        unlisten();
+        return;
       }
-    });
-    if (this.disposed) {
-      unlisten();
-      return;
+      this.unlistenExit = unlisten;
+
+      const result = await ptySpawn(
+        this.options.profile,
+        this.options.cwd ?? null,
+        initialCols,
+        initialRows,
+        (bytes) => this.enqueueWrite(bytes),
+      );
+
+      if (this.disposed) {
+        void ptyKill(result.paneId).catch(() => {});
+        return;
+      }
+
+      this.paneId = result.paneId;
+      this.lastCols = initialCols;
+      this.lastRows = initialRows;
+      // Catch any container resize that completed while ptySpawn was in flight.
+      this.syncSize();
+
+      if (result.warning) {
+        this.options.onWarning?.(result.warning);
+      }
+
+      this.term.focus();
+    } catch (err) {
+      this.dispose();
+      throw err;
     }
-    this.unlistenExit = unlisten;
-
-    const result = await ptySpawn(
-      this.options.profile,
-      this.options.cwd ?? null,
-      this.lastCols,
-      this.lastRows,
-      (bytes) => this.enqueueWrite(bytes),
-    );
-
-    if (this.disposed) {
-      void ptyKill(result.paneId).catch(() => {});
-      return;
-    }
-
-    this.paneId = result.paneId;
-    if (result.warning) {
-      this.options.onWarning?.(result.warning);
-    }
-
-    this.term.focus();
   }
 
   focus(): void {
@@ -182,22 +205,44 @@ export class TerminalPane {
 
     this.webglAddon?.dispose();
     this.webglAddon = null;
+    this.container = null;
 
     this.term.dispose();
   }
 
+  private hasVisibleSize(): boolean {
+    return (
+      this.container !== null &&
+      this.container.clientWidth > 0 &&
+      this.container.clientHeight > 0
+    );
+  }
+
   private loadWebglAddon(): void {
+    let webgl: WebglAddon | null = null;
     try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl.dispose();
-        if (this.webglAddon === webgl) {
+      webgl = new WebglAddon();
+      const instance = webgl;
+      instance.onContextLoss(() => {
+        try {
+          instance.dispose();
+        } catch {
+          // Ignore disposal errors after context loss.
+        }
+        if (this.webglAddon === instance) {
           this.webglAddon = null;
         }
       });
-      this.term.loadAddon(webgl);
-      this.webglAddon = webgl;
+      this.term.loadAddon(instance);
+      this.webglAddon = instance;
     } catch {
+      if (webgl) {
+        try {
+          webgl.dispose();
+        } catch {
+          // Ignore disposal errors if activation partially failed.
+        }
+      }
       this.webglAddon = null;
     }
   }
@@ -214,26 +259,28 @@ export class TerminalPane {
   }
 
   private syncSize(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.hasVisibleSize()) return;
     try {
       this.fitAddon.fit();
     } catch {
       return;
     }
 
-    const cols = Math.max(2, this.term.cols);
-    const rows = Math.max(1, this.term.rows);
+    if (this.paneId === null) {
+      return;
+    }
+
+    const cols = clampCols(this.term.cols);
+    const rows = clampRows(this.term.rows);
     if (cols === this.lastCols && rows === this.lastRows) {
       return;
     }
 
     this.lastCols = cols;
     this.lastRows = rows;
-    if (this.paneId) {
-      void ptyResize(this.paneId, cols, rows).catch((err) => {
-        console.error('Failed to resize PTY:', err);
-      });
-    }
+    void ptyResize(this.paneId, cols, rows).catch((err) => {
+      console.error('Failed to resize PTY:', err);
+    });
   }
 
   private enqueueWrite(bytes: Uint8Array): void {

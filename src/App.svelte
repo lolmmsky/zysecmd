@@ -39,6 +39,8 @@
           pane = null;
         }
       } catch (err) {
+        pane?.dispose();
+        pane = null;
         if (!cancelled) {
           errorMessage = err instanceof Error ? err.message : String(err);
         }
@@ -75,7 +77,9 @@
       <p>{errorMessage}</p>
     </div>
   {:else}
-    <div class="terminal-host" bind:this={hostEl}></div>
+    <div class="terminal-frame">
+      <div class="terminal-host" bind:this={hostEl}></div>
+    </div>
   {/if}
 </main>
 
@@ -125,13 +129,21 @@
     background-color: rgba(148, 163, 184, 0.15);
   }
 
+  .terminal-frame {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    padding: 4px 6px;
+  }
+
   .terminal-host {
     flex: 1 1 auto;
     min-width: 0;
     min-height: 0;
     width: 100%;
     height: 100%;
-    padding: 4px 6px;
+    padding: 0;
   }
 
   .error-state {

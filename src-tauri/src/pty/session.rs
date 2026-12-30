@@ -2,7 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::pty::osc::{OscEvent, OscScanner};
 use crate::shell::ShellKind;
 use parking_lot::Mutex;
-use portable_pty::{Child, MasterPty, PtySize};
+use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -16,6 +16,13 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub fn should_flush(buf_len: usize, elapsed: Duration) -> bool {
     buf_len > 0 && (buf_len >= BATCH_BYTES || elapsed >= BATCH_INTERVAL)
+}
+
+pub(crate) fn clamp_pty_size(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(2, i16::MAX as u16),
+        rows.clamp(1, i16::MAX as u16),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +105,9 @@ impl SessionTracker {
                         command,
                     })
                 } else {
+                    if !self.in_command {
+                        self.last_command = None;
+                    }
                     None
                 }
             }
@@ -157,7 +167,7 @@ pub struct PtySession {
     meta: SessionMeta,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     tracker: Arc<Mutex<SessionTracker>>,
     stop_flag: Arc<AtomicBool>,
     on_event: EventSink,
@@ -167,19 +177,27 @@ impl PtySession {
     pub fn start(
         meta: SessionMeta,
         master: Box<dyn MasterPty + Send>,
-        child: Box<dyn Child + Send + Sync>,
+        mut child: Box<dyn Child + Send + Sync>,
         initial_cwd: Option<String>,
         on_data: DataSink,
         on_event: EventSink,
     ) -> AppResult<Self> {
-        let mut reader = master
-            .try_clone_reader()
-            .map_err(|e| AppError::Pty(format!("failed to clone PTY reader: {e}")))?;
-        let writer = master
-            .take_writer()
-            .map_err(|e| AppError::Pty(format!("failed to acquire PTY writer: {e}")))?;
+        let mut reader = match master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(e) => {
+                let _ = child.kill();
+                return Err(AppError::Pty(format!("failed to clone PTY reader: {e}")));
+            }
+        };
+        let writer = match master.take_writer() {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = child.kill();
+                return Err(AppError::Pty(format!("failed to acquire PTY writer: {e}")));
+            }
+        };
 
-        let child = Arc::new(Mutex::new(child));
+        let killer = Arc::new(Mutex::new(child.clone_killer()));
         let tracker = Arc::new(Mutex::new(SessionTracker::new(
             meta.shell_kind,
             initial_cwd,
@@ -189,53 +207,67 @@ impl PtySession {
 
         let short_id = &meta.pane_id[..meta.pane_id.len().min(8)];
         let reader_stop = Arc::clone(&stop_flag);
-        std::thread::Builder::new()
+        let reader_spawn = std::thread::Builder::new()
             .name(format!("zysecmd-pty-r-{short_id}"))
             .spawn(move || {
                 let mut buf = vec![0u8; READER_BUF_BYTES];
+                let mut tx_open = true;
                 loop {
-                    if reader_stop.load(Ordering::Acquire) {
-                        break;
-                    }
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx.send(buf[..n].to_vec()).is_err() {
-                                break;
+                            // Keep draining until EOF/error even after stop or disconnect so
+                            // ConPTY ClosePseudoConsole cannot deadlock on a full output pipe.
+                            if tx_open && !reader_stop.load(Ordering::Acquire)
+                                && tx.send(buf[..n].to_vec()).is_err()
+                            {
+                                tx_open = false;
                             }
                         }
                         Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
-            })
-            .map_err(|e| AppError::Pty(format!("failed to spawn PTY reader thread: {e}")))?;
+            });
+        if let Err(e) = reader_spawn {
+            let _ = child.kill();
+            return Err(AppError::Pty(format!(
+                "failed to spawn PTY reader thread: {e}"
+            )));
+        }
 
         let flusher_meta = meta.clone();
         let flusher_tracker = Arc::clone(&tracker);
-        let flusher_child = Arc::clone(&child);
+        let flusher_killer = Arc::clone(&killer);
         let flusher_stop = Arc::clone(&stop_flag);
         let flusher_on_event = Arc::clone(&on_event);
-        std::thread::Builder::new()
+        let flusher_spawn = std::thread::Builder::new()
             .name(format!("zysecmd-pty-f-{short_id}"))
             .spawn(move || {
                 run_flusher_loop(
                     rx,
                     flusher_meta,
                     flusher_tracker,
-                    flusher_child,
+                    child,
+                    flusher_killer,
                     flusher_stop,
                     on_data,
                     flusher_on_event,
                 );
-            })
-            .map_err(|e| AppError::Pty(format!("failed to spawn PTY flusher thread: {e}")))?;
+            });
+        if let Err(e) = flusher_spawn {
+            stop_flag.store(true, Ordering::Release);
+            let _ = killer.lock().kill();
+            return Err(AppError::Pty(format!(
+                "failed to spawn PTY flusher thread: {e}"
+            )));
+        }
 
         Ok(Self {
             meta,
             master: Mutex::new(Some(master)),
             writer: Mutex::new(Some(writer)),
-            child,
+            killer,
             tracker,
             stop_flag,
             on_event,
@@ -265,8 +297,7 @@ impl PtySession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> AppResult<()> {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
+        let (cols, rows) = clamp_pty_size(cols, rows);
         let guard = self.master.lock();
         let master = guard
             .as_ref()
@@ -289,7 +320,7 @@ impl PtySession {
             tracker.in_command = false;
             tracker.command_started_at = None;
         }
-        let _ = self.child.lock().kill();
+        let _ = self.killer.lock().kill();
         drop(self.writer.lock().take());
         drop(self.master.lock().take());
     }
@@ -308,11 +339,13 @@ impl PtySession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_flusher_loop(
     rx: mpsc::Receiver<Vec<u8>>,
     meta: SessionMeta,
     tracker: Arc<Mutex<SessionTracker>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    mut child: Box<dyn Child + Send + Sync>,
+    killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     stop_flag: Arc<AtomicBool>,
     on_data: DataSink,
     on_event: EventSink,
@@ -338,6 +371,11 @@ fn run_flusher_loop(
                     continue;
                 }
                 let osc_events = scanner.feed(&chunk);
+                if batch_started.is_none() {
+                    batch_started = Some(Instant::now());
+                }
+                batch.extend_from_slice(&chunk);
+
                 if !osc_events.is_empty() {
                     let pending: Vec<(Option<String>, ShellLifecycleEvent)> = {
                         let mut guard = tracker.lock();
@@ -350,15 +388,28 @@ fn run_flusher_loop(
                             })
                             .collect()
                     };
+
+                    // Flush raw bytes before PromptReady/CommandEnd so consumers reading the
+                    // terminal buffer observe up-to-date output, and skip if channel closed.
+                    let needs_pre_flush = pending.iter().any(|(_, evt)| {
+                        matches!(
+                            evt,
+                            ShellLifecycleEvent::PromptReady
+                                | ShellLifecycleEvent::CommandEnd { .. }
+                        )
+                    });
+                    if needs_pre_flush
+                        && !batch.is_empty()
+                        && !flush_batch(&mut batch, &mut batch_started, &on_data)
+                    {
+                        channel_closed = true;
+                        break;
+                    }
+
                     for (cwd, event) in pending {
                         emit_event(&on_event, &meta, cwd, event);
                     }
                 }
-
-                if batch_started.is_none() {
-                    batch_started = Some(Instant::now());
-                }
-                batch.extend_from_slice(&chunk);
 
                 let elapsed = batch_started.map_or(Duration::ZERO, |t| t.elapsed());
                 if should_flush(batch.len(), elapsed)
@@ -382,19 +433,18 @@ fn run_flusher_loop(
         }
     }
 
+    // Release rx immediately so the reader unblocks and continues draining ConPTY output.
+    drop(rx);
+
     if !channel_closed && !batch.is_empty() {
         let _ = on_data(std::mem::take(&mut batch));
     }
 
     if channel_closed || stop_flag.load(Ordering::Acquire) {
-        let _ = child.lock().kill();
+        let _ = killer.lock().kill();
     }
 
-    let exit_code = child
-        .lock()
-        .wait()
-        .ok()
-        .map(|status| status.exit_code() as i32);
+    let exit_code = child.wait().ok().map(|status| status.exit_code() as i32);
 
     let cwd = {
         let mut guard = tracker.lock();
@@ -540,5 +590,62 @@ mod tests {
         ));
         assert!(!tracker.in_command);
         assert!(tracker.last_command.is_none());
+    }
+
+    #[test]
+    fn non_cmd_prompt_start_clears_stale_command_only_when_idle() {
+        let mut tracker = SessionTracker::new(ShellKind::PowerShell, None);
+
+        assert_eq!(
+            tracker.handle_osc(OscEvent::CommandLine("aborted".to_string())),
+            None
+        );
+        assert_eq!(tracker.last_command.as_deref(), Some("aborted"));
+
+        // Idle PromptStart clears stale last_command.
+        assert_eq!(tracker.handle_osc(OscEvent::PromptStart), None);
+        assert!(tracker.last_command.is_none());
+
+        // Active command preserves last_command across PromptStart.
+        assert_eq!(
+            tracker.handle_osc(OscEvent::CommandLine("running".to_string())),
+            None
+        );
+        assert!(matches!(
+            tracker.handle_osc(OscEvent::CommandStart),
+            Some(ShellLifecycleEvent::CommandStart { .. })
+        ));
+        assert_eq!(tracker.handle_osc(OscEvent::PromptStart), None);
+        assert_eq!(tracker.last_command.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn cmd_write_cr_without_prompt_ready_does_not_start_command() {
+        let mut tracker = SessionTracker::new(ShellKind::Cmd, None);
+
+        assert_eq!(tracker.handle_write(b"echo hi\r"), None);
+        assert!(!tracker.in_command);
+
+        assert_eq!(
+            tracker.handle_osc(OscEvent::PromptReady),
+            Some(ShellLifecycleEvent::PromptReady)
+        );
+        // PromptStart clears prompt_ready back to false.
+        assert_eq!(tracker.handle_osc(OscEvent::PromptStart), None);
+        assert!(!tracker.prompt_ready);
+
+        assert_eq!(tracker.handle_write(b"\r"), None);
+        assert!(!tracker.in_command);
+    }
+
+    #[test]
+    fn clamp_pty_size_bounds_to_positive_i16_range() {
+        assert_eq!(clamp_pty_size(0, 0), (2, 1));
+        assert_eq!(clamp_pty_size(1, 0), (2, 1));
+        assert_eq!(clamp_pty_size(80, 24), (80, 24));
+        assert_eq!(
+            clamp_pty_size(u16::MAX, u16::MAX),
+            (i16::MAX as u16, i16::MAX as u16)
+        );
     }
 }

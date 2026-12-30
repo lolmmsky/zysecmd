@@ -106,8 +106,11 @@ pub fn pty_resize(
 }
 
 #[tauri::command]
-pub fn pty_kill(state: State<'_, AppState>, pane_id: String) -> AppResult<()> {
-    state.pty_manager.kill(&pane_id)
+pub async fn pty_kill(state: State<'_, AppState>, pane_id: String) -> AppResult<()> {
+    let manager = Arc::clone(&state.pty_manager);
+    tauri::async_runtime::spawn_blocking(move || manager.kill(&pane_id))
+        .await
+        .map_err(|e| AppError::Pty(format!("failed to join pty_kill task: {e}")))?
 }
 
 #[tauri::command]

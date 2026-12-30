@@ -1,6 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::pty::session::{
-    DataSink, EventSink, PtySession, SessionEventCtx, SessionMeta, ShellLifecycleEvent,
+    clamp_pty_size, DataSink, EventSink, PtySession, SessionEventCtx, SessionMeta,
+    ShellLifecycleEvent,
 };
 use crate::shell::{build_launch_spec, IntegrationScripts, ShellProfile};
 use parking_lot::Mutex;
@@ -59,8 +60,7 @@ impl PtyManager {
         on_data: DataSink,
         on_event: EventSink,
     ) -> AppResult<SpawnResult> {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
+        let (cols, rows) = clamp_pty_size(cols, rows);
         let home = user_home_dir();
         let (resolved_cwd, warning) = resolve_cwd(cwd.as_deref(), &home);
 
@@ -118,7 +118,13 @@ impl PtyManager {
             event_wrapper,
         )?);
 
-        self.sessions.lock().insert(pane_id.clone(), session);
+        {
+            // Lock order is strictly sessions -> tracker; skip insert if Exit raced first.
+            let mut map = self.sessions.lock();
+            if session.is_alive() {
+                map.insert(pane_id.clone(), session);
+            }
+        }
 
         Ok(SpawnResult { pane_id, warning })
     }

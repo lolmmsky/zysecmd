@@ -40,12 +40,12 @@ export interface PtyExitEvent {
   exitCode: number | null;
 }
 
-function toUint8Array(payload: ArrayBuffer | Uint8Array | number[]): Uint8Array {
+function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
   }
-  if (payload instanceof Uint8Array) {
-    return payload;
+  if (ArrayBuffer.isView(payload)) {
+    return new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
   }
   return Uint8Array.from(payload);
 }
@@ -57,7 +57,7 @@ export async function ptySpawn(
   rows: number,
   onChunk: (bytes: Uint8Array) => void,
 ): Promise<SpawnResult> {
-  const onData = new Channel<ArrayBuffer | number[]>();
+  const onData = new Channel<ArrayBuffer | ArrayBufferView | number[]>();
   onData.onmessage = (payload) => {
     onChunk(toUint8Array(payload));
   };
