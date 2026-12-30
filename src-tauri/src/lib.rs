@@ -14,10 +14,13 @@ use crate::store::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::SystemTime;
 use tauri::{Manager, RunEvent};
+
+const LOG_RETENTION_FILES: usize = 7;
 
 fn resolve_data_dir() -> PathBuf {
     directories::BaseDirs::new()
@@ -26,9 +29,100 @@ fn resolve_data_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("zysecmd"))
 }
 
+fn is_zysecmd_log_file(name: &str) -> bool {
+    name == "zysecmd.log" || name.starts_with("zysecmd.log.")
+}
+
+/// Retains only the newest `keep` files matching `zysecmd.log` or `zysecmd.log.*`
+/// in `logs_dir`, ignoring unrelated files and subdirectories.
+pub(crate) fn prune_old_logs(logs_dir: &Path, keep: usize) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(logs_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    let mut logs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_zysecmd_log_file(&name) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        logs.push((modified, name, entry.path()));
+    }
+
+    // Sort newest first by modification time, breaking ties by filename descending.
+    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    for (_, _, path) in logs.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    Ok(())
+}
+
+fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let logs_dir = data_dir.join("logs");
+    if let Err(err) = std::fs::create_dir_all(&logs_dir) {
+        eprintln!(
+            "failed to create log directory {}: {err}",
+            logs_dir.display()
+        );
+        return None;
+    }
+    if let Err(err) = prune_old_logs(&logs_dir, LOG_RETENTION_FILES) {
+        eprintln!("failed to prune old logs in {}: {err}", logs_dir.display());
+    }
+
+    let file_appender = match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("zysecmd.log")
+        .max_log_files(LOG_RETENTION_FILES)
+        .build(&logs_dir)
+    {
+        Ok(appender) => appender,
+        Err(err) => {
+            eprintln!("failed to initialize rolling log appender: {err}");
+            return None;
+        }
+    };
+
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("zysecmd=info,zysecmd_lib=info,warn"));
+
+    if tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(non_blocking)
+        .try_init()
+        .is_err()
+    {
+        return None;
+    }
+
+    Some(guard)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = resolve_data_dir();
+    let _log_guard = init_logging(&data_dir);
+    tracing::info!(
+        "starting zysecmd v{} (data_dir={})",
+        env!("CARGO_PKG_VERSION"),
+        data_dir.display()
+    );
     let scripts = materialize_scripts(&data_dir)
         .expect("failed to materialize shell integration scripts");
     let db = Db::open(&data_dir.join("data.db")).expect("failed to open sqlite database");
@@ -121,4 +215,43 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_old_logs;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn prune_old_logs_keeps_newest_seven_and_ignores_unrelated() {
+        let dir = std::env::temp_dir().join(format!("zysecmd-log-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        for day in 1..=10 {
+            let name = format!("zysecmd.log.2026-12-{day:02}");
+            fs::write(dir.join(name), format!("day {day}")).unwrap();
+        }
+        fs::write(dir.join("other.log"), "keep").unwrap();
+        fs::write(dir.join("notes.txt"), "keep").unwrap();
+        fs::write(dir.join("zysecmd.logger.txt"), "keep").unwrap();
+        fs::create_dir_all(dir.join("zysecmd.log.dir")).unwrap();
+
+        prune_old_logs(&dir, 7).unwrap();
+
+        for day in 1..=3 {
+            let name = format!("zysecmd.log.2026-12-{day:02}");
+            assert!(!dir.join(&name).exists(), "expected {name} to be pruned");
+        }
+        for day in 4..=10 {
+            let name = format!("zysecmd.log.2026-12-{day:02}");
+            assert!(dir.join(&name).exists(), "expected {name} to be kept");
+        }
+        assert!(dir.join("other.log").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("zysecmd.logger.txt").exists());
+        assert!(dir.join("zysecmd.log.dir").is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

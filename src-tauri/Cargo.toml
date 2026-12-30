@@ -13,11 +13,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "zysecmd"
 path = "src/main.rs"
 
+# Exact `=` pins for Tauri crates keep builds compatible with rustc 1.89.0 (MSRV).
 [build-dependencies]
-tauri-build = "=2.6.3"
+tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
-tauri = "=2.11.6"
+tauri = { version = "=2.11.6", features = [] }
 tauri-plugin-window-state = "=2.4.1"
 tauri-plugin-notification = "=2.4.0"
 tauri-plugin-single-instance = "=2.4.5"
