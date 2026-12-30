@@ -67,7 +67,8 @@ impl PrivacyFilter {
         if self.ignore_leading_space && without_eol.chars().next().is_some_and(char::is_whitespace) {
             return true;
         }
-        self.patterns.iter().any(|re| re.is_match(trimmed))
+        let candidate = without_eol.trim_end();
+        self.patterns.iter().any(|re| re.is_match(candidate))
     }
 }
 
@@ -336,6 +337,14 @@ mod tests {
         let allow_leading = PrivacyFilter::new(false, &[]).expect("valid empty patterns");
         assert!(!allow_leading.should_ignore(" echo hi"));
         assert!(allow_leading.should_ignore("   \r\n"));
+
+        let default_patterns: Vec<String> = DEFAULT_IGNORE_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let allow_leading_default =
+            PrivacyFilter::new(false, &default_patterns).expect("valid default patterns");
+        assert!(allow_leading_default.should_ignore(" -p secret"));
 
         let invalid = PrivacyFilter::new(true, &["[unclosed".to_string()]);
         assert!(matches!(invalid, Err(AppError::Config(_))));

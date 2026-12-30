@@ -164,4 +164,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn open_creates_parent_dirs_and_enables_wal() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "zysecmd-db-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db_path = base_dir.join("nested").join("data.db");
+
+        {
+            let db = Db::open(&db_path).expect("file db should open");
+            assert!(db_path.exists());
+            let journal_mode: String = db
+                .with_conn(|conn| {
+                    conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                        .map_err(|e| AppError::Db(e.to_string()))
+                })
+                .expect("query journal_mode");
+            assert_eq!(journal_mode.to_lowercase(), "wal");
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
