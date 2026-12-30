@@ -40,7 +40,7 @@
 
   let activeFavorite = $state<Favorite | null>(null);
   let activeParams = $state<TemplateParam[]>([]);
-  let paramValues = $state<Record<string, string>>(Object.create(null));
+  let paramValues = $state<string[]>([]);
   let pendingExecute = $state(true);
 
   let formId = $state<number | null>(null);
@@ -136,8 +136,16 @@
     return [...preferred, ...others];
   });
 
+  function buildParamValuesMap(): Record<string, string> {
+    const out: Record<string, string> = Object.create(null);
+    activeParams.forEach((param, idx) => {
+      out[param.name] = paramValues[idx] ?? '';
+    });
+    return out;
+  }
+
   let livePreview = $derived(
-    activeFavorite ? renderTemplate(activeFavorite.template, paramValues) : '',
+    activeFavorite ? renderTemplate(activeFavorite.template, buildParamValuesMap()) : '',
   );
 
   let formDetectedParams = $derived(parseParams(formTemplate));
@@ -210,7 +218,7 @@
     mode = 'list';
     activeFavorite = null;
     activeParams = [];
-    paramValues = Object.create(null);
+    paramValues = [];
     formError = null;
     if (!options?.preserveError) {
       errorMsg = null;
@@ -237,10 +245,7 @@
       return;
     }
 
-    const initial: Record<string, string> = Object.create(null);
-    for (const param of params) {
-      initial[param.name] = param.defaultValue;
-    }
+    const initial = params.map((param) => param.defaultValue);
     viewSeq += 1;
     errorMsg = null;
     activeFavorite = item;
@@ -256,7 +261,7 @@
 
   function submitParams(execute: boolean) {
     if (!activeFavorite) return;
-    const rendered = renderTemplate(activeFavorite.template, paramValues);
+    const rendered = renderTemplate(activeFavorite.template, buildParamValuesMap());
     const prepared = prepareFavoriteCommand(rendered, execute);
     if (!prepared.ok) {
       errorMsg = prepared.reason;
@@ -644,7 +649,7 @@
                   type="text"
                   class="field-input mono"
                   bind:this={firstParamInputEl}
-                  bind:value={paramValues[param.name]}
+                  bind:value={paramValues[idx]}
                   placeholder={param.defaultValue || `输入 ${param.name}`}
                   onkeydown={handleParamKeyDown}
                   autocomplete="off"
@@ -654,7 +659,7 @@
                 <input
                   type="text"
                   class="field-input mono"
-                  bind:value={paramValues[param.name]}
+                  bind:value={paramValues[idx]}
                   placeholder={param.defaultValue || `输入 ${param.name}`}
                   onkeydown={handleParamKeyDown}
                   autocomplete="off"
