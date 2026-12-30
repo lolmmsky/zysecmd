@@ -1226,14 +1226,6 @@
 
     const anyOverlayOpen =
       commandPaletteOpen || launchConfigsOpen || historyOpen || dirJumpOpen || favoritesOpen;
-    if (anyOverlayOpen) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (OVERLAY_TOGGLE_ACTIONS.has(action)) {
-        dispatchAction(action);
-      }
-      return;
-    }
 
     if (isUiEditable(e.target)) {
       if (action === 'find' && searchOpen) {
@@ -1241,6 +1233,19 @@
         e.stopPropagation();
         searchInputEl?.focus();
         searchInputEl?.select();
+      } else if (anyOverlayOpen && OVERLAY_TOGGLE_ACTIONS.has(action)) {
+        e.preventDefault();
+        e.stopPropagation();
+        dispatchAction(action);
+      }
+      return;
+    }
+
+    if (anyOverlayOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (OVERLAY_TOGGLE_ACTIONS.has(action)) {
+        dispatchAction(action);
       }
       return;
     }
@@ -1330,8 +1335,6 @@
             }
           }
           allowClose = true;
-          unlistenClose?.();
-          unlistenClose = null;
           try {
             await currentWin.close();
           } catch (err) {
