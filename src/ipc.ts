@@ -1,0 +1,112 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+
+export interface ShellProfile {
+  name: string;
+  command: string;
+  args: string[];
+  shell_integration: boolean;
+}
+
+export interface SpawnResult {
+  paneId: string;
+  warning: string | null;
+}
+
+export interface PromptReadyEvent {
+  paneId: string;
+}
+
+export interface CommandStartEvent {
+  paneId: string;
+  command: string | null;
+  startedAt: number;
+}
+
+export interface CommandEndEvent {
+  paneId: string;
+  exitCode: number | null;
+  durationMs: number | null;
+  command: string | null;
+}
+
+export interface CwdEvent {
+  paneId: string;
+  cwd: string;
+}
+
+export interface PtyExitEvent {
+  paneId: string;
+  exitCode: number | null;
+}
+
+function toUint8Array(payload: ArrayBuffer | Uint8Array | number[]): Uint8Array {
+  if (payload instanceof ArrayBuffer) {
+    return new Uint8Array(payload);
+  }
+  if (payload instanceof Uint8Array) {
+    return payload;
+  }
+  return Uint8Array.from(payload);
+}
+
+export async function ptySpawn(
+  profile: string,
+  cwd: string | null,
+  cols: number,
+  rows: number,
+  onChunk: (bytes: Uint8Array) => void,
+): Promise<SpawnResult> {
+  const onData = new Channel<ArrayBuffer | number[]>();
+  onData.onmessage = (payload) => {
+    onChunk(toUint8Array(payload));
+  };
+
+  return invoke<SpawnResult>('pty_spawn', {
+    profile,
+    cwd,
+    cols,
+    rows,
+    onData,
+  });
+}
+
+export async function ptyWrite(paneId: string, data: string): Promise<void> {
+  return invoke<void>('pty_write', { paneId, data });
+}
+
+export async function ptyResize(paneId: string, cols: number, rows: number): Promise<void> {
+  return invoke<void>('pty_resize', { paneId, cols, rows });
+}
+
+export async function ptyKill(paneId: string): Promise<void> {
+  return invoke<void>('pty_kill', { paneId });
+}
+
+export async function ptyHasChildProcess(paneId: string): Promise<boolean> {
+  return invoke<boolean>('pty_has_child_process', { paneId });
+}
+
+export async function profilesList(): Promise<ShellProfile[]> {
+  return invoke<ShellProfile[]>('profiles_list');
+}
+
+export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {
+  return listen<PromptReadyEvent>('shell://prompt-ready', (e) => handler(e.payload));
+}
+
+export function onCommandStart(handler: (event: CommandStartEvent) => void): Promise<UnlistenFn> {
+  return listen<CommandStartEvent>('shell://command-start', (e) => handler(e.payload));
+}
+
+export function onCommandEnd(handler: (event: CommandEndEvent) => void): Promise<UnlistenFn> {
+  return listen<CommandEndEvent>('shell://command-end', (e) => handler(e.payload));
+}
+
+export function onCwd(handler: (event: CwdEvent) => void): Promise<UnlistenFn> {
+  return listen<CwdEvent>('shell://cwd', (e) => handler(e.payload));
+}
+
+export function onPtyExit(handler: (event: PtyExitEvent) => void): Promise<UnlistenFn> {
+  return listen<PtyExitEvent>('pty://exit', (e) => handler(e.payload));
+}

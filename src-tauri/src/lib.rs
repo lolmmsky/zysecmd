@@ -1,10 +1,53 @@
 pub mod error;
+pub mod ipc;
 pub mod pty;
 pub mod shell;
 
+use crate::ipc::AppState;
+use crate::pty::manager::PtyManager;
+use crate::shell::{detect_profiles, materialize_scripts};
+use parking_lot::RwLock;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{Manager, RunEvent};
+
+fn resolve_data_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.config_dir().join("zysecmd"))
+        .or_else(|| std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("zysecmd")))
+        .unwrap_or_else(|| std::env::temp_dir().join("zysecmd"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .run(tauri::generate_context!())
-        .expect("error while running zysecmd");
+    let data_dir = resolve_data_dir();
+    let scripts = materialize_scripts(&data_dir)
+        .expect("failed to materialize shell integration scripts");
+    let profiles = detect_profiles();
+    let app_state = AppState {
+        pty_manager: Arc::new(PtyManager::new(scripts)),
+        profiles: RwLock::new(profiles),
+        data_dir,
+    };
+
+    let app = tauri::Builder::default()
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            ipc::pty_spawn,
+            ipc::pty_write,
+            ipc::pty_resize,
+            ipc::pty_kill,
+            ipc::pty_has_child_process,
+            ipc::profiles_list,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building zysecmd");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.pty_manager.kill_all();
+            }
+        }
+    });
 }
