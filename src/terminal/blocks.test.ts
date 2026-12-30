@@ -99,6 +99,25 @@ describe('BlockTracker lifecycle and completion', () => {
     expect(pruned.map((b) => b.id)).toEqual([b1.id, b2.id]);
     expect(tracker.getBlocks().map((b) => b.command)).toEqual(['c3', 'c4', 'c5']);
   });
+
+  it('auto-closes a still-active block when startBlock is called twice and notifies onAutoClose', () => {
+    const autoClosed: BlockRecord[] = [];
+    const tracker = new BlockTracker(10, undefined, (closed) => {
+      autoClosed.push(closed);
+    });
+
+    const first = tracker.startBlock(2, 'first');
+    expect(tracker.getActive()).toBe(first);
+
+    const second = tracker.startBlock(7, 'second');
+    expect(autoClosed).toEqual([first]);
+    expect(first.endLine).toBe(7);
+    expect(tracker.getActive()).toBe(second);
+
+    const finished = tracker.finishBlock(10, 0, 120);
+    expect(finished).toBe(second);
+    expect(tracker.getActive()).toBeNull();
+  });
 });
 
 describe('BlockTracker extractOutput', () => {

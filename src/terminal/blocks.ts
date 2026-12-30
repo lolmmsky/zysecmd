@@ -48,13 +48,23 @@ export function formatDuration(durationMs: number | null): string {
 export class BlockTracker {
   private readonly maxBlocks: number;
   private readonly onPrune?: (dropped: BlockRecord[]) => void;
+  private readonly onAutoClose?: (closed: BlockRecord) => void;
   private readonly blocks: BlockRecord[] = [];
   private activeBlock: BlockRecord | null = null;
   private nextId = 1;
 
-  constructor(maxBlocks = 500, onPrune?: (dropped: BlockRecord[]) => void) {
+  constructor(
+    maxBlocks = 500,
+    onPrune?: (dropped: BlockRecord[]) => void,
+    onAutoClose?: (closed: BlockRecord) => void,
+  ) {
     this.maxBlocks = Math.max(1, maxBlocks);
     this.onPrune = onPrune;
+    this.onAutoClose = onAutoClose;
+  }
+
+  getActive(): BlockRecord | null {
+    return this.activeBlock;
   }
 
   startBlock(
@@ -63,6 +73,13 @@ export class BlockTracker {
     getLine?: () => number,
     outputStartLine?: number,
   ): BlockRecord {
+    if (this.activeBlock) {
+      const prev = this.activeBlock;
+      this.activeBlock = null;
+      prev.endLine = Math.max(prev.outputStartLine, startLine);
+      this.onAutoClose?.(prev);
+    }
+
     const record: BlockRecord = {
       id: this.nextId++,
       command,
@@ -148,10 +165,10 @@ export class BlockTracker {
     return null;
   }
 
-  extractOutput(block: BlockRecord, readLine: (y: number) => string): string {
+  getOutputRange(block: BlockRecord): { start: number; end: number } | null {
     const start = block.getLine();
     if (start < 0) {
-      return '';
+      return null;
     }
     const offset = Math.max(0, block.outputStartLine - block.startLine);
     const outStart = start + offset;
@@ -161,11 +178,19 @@ export class BlockTracker {
         ? block.endLine + (start - block.startLine)
         : null;
     if (end === null || end < outStart) {
+      return null;
+    }
+    return { start: outStart, end };
+  }
+
+  extractOutput(block: BlockRecord, readLine: (y: number) => string): string {
+    const range = this.getOutputRange(block);
+    if (!range) {
       return '';
     }
 
     const lines: string[] = [];
-    for (let y = outStart; y < end; y += 1) {
+    for (let y = range.start; y < range.end; y += 1) {
       lines.push(readLine(y));
     }
     let endIdx = lines.length;

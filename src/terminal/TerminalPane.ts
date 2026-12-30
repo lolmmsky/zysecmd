@@ -26,13 +26,65 @@ const MAX_RETAINED_BLOCKS = 500;
 const BLOCK_COLOR_NORMAL = 'rgba(45, 212, 191, 0.45)';
 const BLOCK_COLOR_FAILED = '#EF4444';
 
+interface BlockBadgeSpec {
+  text: string;
+  color: string;
+}
+
+interface PendingStartMeta {
+  command: string | null;
+}
+
+interface PendingEndMeta {
+  exitCode: number | null;
+  durationMs: number | null;
+  command: string | null;
+}
+
 interface BlockVisual {
   marker?: IMarker;
   endMarker?: IMarker;
   decoration?: IDecoration;
   renderDisposable?: IDisposable;
+  badgeDecoration?: IDecoration;
+  badgeRenderDisposable?: IDisposable;
+  badgeEl?: HTMLSpanElement;
   failed: boolean;
-  tooltip: string;
+  badge: BlockBadgeSpec | null;
+}
+
+function parseOsc133ExitCode(data: string): number | null {
+  if (!data.startsWith('D;')) return null;
+  const raw = data.slice(2).split(';')[0].trim();
+  if (!raw || !/^-?\d+$/.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function formatBlockBadge(
+  exitCode: number | null,
+  durationMs: number | null,
+): BlockBadgeSpec | null {
+  const duration = formatDuration(durationMs);
+  if (exitCode === 0) {
+    return {
+      text: duration ? `✓ ${duration}` : '✓',
+      color: 'rgba(45, 212, 191, 0.8)',
+    };
+  }
+  if (exitCode !== null) {
+    return {
+      text: duration ? `✗ ${exitCode} · ${duration}` : `✗ ${exitCode}`,
+      color: BLOCK_COLOR_FAILED,
+    };
+  }
+  if (duration) {
+    return {
+      text: duration,
+      color: '#94A3B8',
+    };
+  }
+  return null;
 }
 
 export interface CommandFinishedInfo {
@@ -74,6 +126,10 @@ export class TerminalPane {
   private readonly cmdCapture: CmdLineCapture | null;
   private readonly blockTracker: BlockTracker;
   private readonly blockVisuals = new Map<number, BlockVisual>();
+  private awaitingStartMeta: BlockRecord[] = [];
+  private unmatchedStartMeta: PendingStartMeta[] = [];
+  private awaitingEndMeta: BlockRecord[] = [];
+  private unmatchedEndMeta: PendingEndMeta[] = [];
   private webglAddon: WebglAddon | null = null;
   private webglFailed = false;
   private resizeObserver: ResizeObserver | null = null;
@@ -108,11 +164,21 @@ export class TerminalPane {
     this.profileName = options.profile;
     this.isCmdShell = options.isCmdShell ?? false;
     this.cmdCapture = this.isCmdShell ? new CmdLineCapture() : null;
-    this.blockTracker = new BlockTracker(MAX_RETAINED_BLOCKS, (dropped) => {
-      for (const block of dropped) {
-        this.disposeBlockVisual(block.id);
-      }
-    });
+    this.blockTracker = new BlockTracker(
+      MAX_RETAINED_BLOCKS,
+      (dropped) => {
+        const droppedIds = new Set(dropped.map((b) => b.id));
+        this.awaitingStartMeta = this.awaitingStartMeta.filter((b) => !droppedIds.has(b.id));
+        this.awaitingEndMeta = this.awaitingEndMeta.filter((b) => !droppedIds.has(b.id));
+        for (const block of dropped) {
+          this.disposeBlockVisual(block.id);
+        }
+      },
+      (closed) => {
+        this.awaitingStartMeta = this.awaitingStartMeta.filter((b) => b.id !== closed.id);
+        this.disposeBlockVisual(closed.id);
+      },
+    );
     this.currentCwd = options.cwd ?? null;
     if (options.hostEl) {
       this.hostEl = options.hostEl;
@@ -218,21 +284,31 @@ export class TerminalPane {
 
       this.osc133Disposable = this.term.parser.registerOscHandler(133, (data) => {
         if (this.disposed) return true;
-        if (data === 'A') {
+        if (data === 'A' || data.startsWith('A;')) {
+          if (this.isCmdShell && this.blockTracker.getActive()) {
+            this.finishBlockSync(null);
+          }
           this.clearBlockPromptMarker();
           if (this.cmdCapture) {
             this.cmdCapture.onOutputClearedOrCommandStart();
             this.clearPromptMarker();
           }
-        } else if (data === 'C') {
+        } else if (data === 'B' || data.startsWith('B;')) {
+          this.captureBlockPromptMarker();
+          if (this.cmdCapture) {
+            this.capturePromptReadyCursor();
+          }
+        } else if (data === 'C' || data.startsWith('C;')) {
           if (this.cmdCapture) {
             this.cmdCapture.onOutputClearedOrCommandStart();
             this.clearPromptMarker();
           }
-        } else if (data === 'B') {
-          this.captureBlockPromptMarker();
-          if (this.cmdCapture) {
-            this.capturePromptReadyCursor();
+          if (!this.isCmdShell) {
+            this.startNonCmdBlockSync();
+          }
+        } else if (data === 'D' || data.startsWith('D;')) {
+          if (!this.isCmdShell) {
+            this.finishBlockSync(parseOsc133ExitCode(data));
           }
         }
         return true;
@@ -252,6 +328,7 @@ export class TerminalPane {
               lineY,
             );
             this.clearPromptMarker();
+            this.startCmdBlockFromPrompt();
             if (command !== null) {
               void historyRecordBestEffort({
                 command,
@@ -304,24 +381,17 @@ export class TerminalPane {
 
       const unlistenCommandStart = await onCommandStart((event) => {
         if (this.disposed || this.paneId === null || event.paneId !== this.paneId) return;
-        const buf = this.term.buffer.active;
-        let marker: IMarker | undefined;
-        try {
-          marker = this.term.registerMarker(0);
-        } catch {
-          marker = undefined;
+        const block = this.awaitingStartMeta.shift();
+        if (block) {
+          if (event.command !== null && event.command.length > 0) {
+            block.command = event.command;
+          }
+        } else {
+          this.unmatchedStartMeta.push({ command: event.command });
+          if (this.unmatchedStartMeta.length > MAX_RETAINED_BLOCKS) {
+            this.unmatchedStartMeta.shift();
+          }
         }
-        const startLine = marker && marker.line >= 0 ? marker.line : buf.baseY + buf.cursorY;
-        const promptLine = this.blockPromptMarker?.line ?? -1;
-        this.clearBlockPromptMarker();
-        const outputStartLine = promptLine === startLine ? startLine + 1 : startLine;
-        const record = this.blockTracker.startBlock(
-          startLine,
-          event.command ?? undefined,
-          marker ? () => marker.line : undefined,
-          outputStartLine,
-        );
-        this.attachBlockDecoration(record.id, marker);
       });
       if (this.disposed) {
         unlistenCommandStart();
@@ -331,31 +401,20 @@ export class TerminalPane {
 
       const unlistenCommandEnd = await onCommandEnd((event) => {
         if (this.disposed || this.paneId === null || event.paneId !== this.paneId) return;
-        const buf = this.term.buffer.active;
-        let endMarker: IMarker | undefined;
-        try {
-          endMarker = this.term.registerMarker(0);
-        } catch {
-          endMarker = undefined;
-        }
-        const endLine = endMarker && endMarker.line >= 0 ? endMarker.line : buf.baseY + buf.cursorY;
-        const finished = this.blockTracker.finishBlock(
-          endLine,
-          event.exitCode,
-          event.durationMs,
-          event.command ?? undefined,
-          endMarker ? () => endMarker.line : undefined,
-        );
-        if (finished) {
-          this.finalizeBlockDecoration(finished, endMarker);
-        } else {
-          endMarker?.dispose();
-        }
-        this.options.onCommandFinished?.({
+        const meta: PendingEndMeta = {
           exitCode: event.exitCode,
           durationMs: event.durationMs,
-          command: finished?.command ?? event.command,
-        });
+          command: event.command,
+        };
+        const block = this.awaitingEndMeta.shift();
+        if (block) {
+          this.applyCommandEndMeta(block, meta);
+        } else {
+          this.unmatchedEndMeta.push(meta);
+          if (this.unmatchedEndMeta.length > MAX_RETAINED_BLOCKS) {
+            this.unmatchedEndMeta.shift();
+          }
+        }
       });
       if (this.disposed) {
         unlistenCommandEnd();
@@ -462,7 +521,7 @@ export class TerminalPane {
   }
 
   jumpPrevBlock(): boolean {
-    if (this.disposed) return false;
+    if (this.disposed || this.term.buffer.active.type === 'alternate') return false;
     const target = this.blockTracker.jumpPrev(this.term.buffer.active.viewportY);
     if (target === null) return false;
     this.term.scrollToLine(Math.min(target, this.term.buffer.active.baseY));
@@ -470,7 +529,7 @@ export class TerminalPane {
   }
 
   jumpNextBlock(): boolean {
-    if (this.disposed) return false;
+    if (this.disposed || this.term.buffer.active.type === 'alternate') return false;
     const target = this.blockTracker.jumpNext(this.term.buffer.active.viewportY);
     if (target === null) return false;
     this.term.scrollToLine(Math.min(target, this.term.buffer.active.baseY));
@@ -478,14 +537,40 @@ export class TerminalPane {
   }
 
   getLastBlockOutput(): string | null {
-    if (this.disposed) return null;
+    if (this.disposed || this.term.buffer.active.type === 'alternate') return null;
     const block = this.blockTracker.getLastCompleted();
     if (!block) return null;
+    const range = this.blockTracker.getOutputRange(block);
+    if (!range) return '';
     const buf = this.term.buffer.active;
-    return this.blockTracker.extractOutput(
-      block,
-      (y) => buf.getLine(y)?.translateToString(true) ?? '',
-    );
+    const logicalLines: string[] = [];
+    let currentParts: string[] = [];
+    for (let y = range.start; y < range.end; y += 1) {
+      const line = buf.getLine(y);
+      if (!line) {
+        if (currentParts.length > 0) {
+          logicalLines.push(currentParts.join(''));
+          currentParts = [];
+        }
+        logicalLines.push('');
+        continue;
+      }
+      const next = y + 1 < range.end ? buf.getLine(y + 1) : undefined;
+      const continues = Boolean(next?.isWrapped);
+      currentParts.push(line.translateToString(!continues));
+      if (!continues) {
+        logicalLines.push(currentParts.join(''));
+        currentParts = [];
+      }
+    }
+    if (currentParts.length > 0) {
+      logicalLines.push(currentParts.join(''));
+    }
+    let endIdx = logicalLines.length;
+    while (endIdx > 0 && logicalLines[endIdx - 1].trim().length === 0) {
+      endIdx -= 1;
+    }
+    return logicalLines.slice(0, endIdx).join('\n');
   }
 
   getPaneId(): string | null {
@@ -506,9 +591,15 @@ export class TerminalPane {
 
   sendInput(text: string): boolean {
     if (this.disposed || !this.paneId || text.length === 0) return false;
-    if (this.cmdCapture && (text.includes('\r') || text.includes('\x03'))) {
-      this.cmdCapture.onOutputClearedOrCommandStart();
-      this.clearPromptMarker();
+    if (this.cmdCapture) {
+      if (text.includes('\r') && this.cmdCapture.isReady()) {
+        this.cmdCapture.onOutputClearedOrCommandStart();
+        this.clearPromptMarker();
+        this.startCmdBlockFromPrompt();
+      } else if (text.includes('\x03')) {
+        this.cmdCapture.onOutputClearedOrCommandStart();
+        this.clearPromptMarker();
+      }
     }
     void ptyWrite(this.paneId, text).catch((err) => {
       console.error('Failed to write to PTY:', err);
@@ -574,6 +665,10 @@ export class TerminalPane {
     this.clearPromptMarker();
     this.clearBlockPromptMarker();
 
+    this.awaitingStartMeta = [];
+    this.unmatchedStartMeta = [];
+    this.awaitingEndMeta = [];
+    this.unmatchedEndMeta = [];
     for (const blockId of Array.from(this.blockVisuals.keys())) {
       this.disposeBlockVisual(blockId);
     }
@@ -720,6 +815,7 @@ export class TerminalPane {
   private captureBlockPromptMarker(): void {
     if (this.disposed) return;
     this.clearBlockPromptMarker();
+    if (this.term.buffer.active.type === 'alternate') return;
     try {
       this.blockPromptMarker = this.term.registerMarker(0) ?? null;
     } catch {
@@ -727,11 +823,133 @@ export class TerminalPane {
     }
   }
 
+  private startCmdBlockFromPrompt(): void {
+    if (this.disposed) return;
+    const buf = this.term.buffer.active;
+    if (buf.type === 'alternate') {
+      this.clearBlockPromptMarker();
+      return;
+    }
+    const takenMarker = this.blockPromptMarker;
+    this.blockPromptMarker = null;
+    let marker: IMarker | undefined = takenMarker ?? undefined;
+    if (!marker || marker.line < 0) {
+      takenMarker?.dispose();
+      try {
+        marker = this.term.registerMarker(0);
+      } catch {
+        marker = undefined;
+      }
+    }
+    const startLine = marker && marker.line >= 0 ? marker.line : buf.baseY + buf.cursorY;
+    this.startBlockAt(startLine, startLine + 1, marker);
+  }
+
+  private startNonCmdBlockSync(): void {
+    if (this.disposed) return;
+    const buf = this.term.buffer.active;
+    if (buf.type === 'alternate') {
+      this.clearBlockPromptMarker();
+      return;
+    }
+    let marker: IMarker | undefined;
+    try {
+      marker = this.term.registerMarker(0);
+    } catch {
+      marker = undefined;
+    }
+    const startLine = marker && marker.line >= 0 ? marker.line : buf.baseY + buf.cursorY;
+    const promptLine = this.blockPromptMarker?.line ?? -1;
+    this.clearBlockPromptMarker();
+    const outputStartLine = promptLine === startLine ? startLine + 1 : startLine;
+    this.startBlockAt(startLine, outputStartLine, marker);
+  }
+
+  private startBlockAt(startLine: number, outputStartLine: number, marker?: IMarker): void {
+    const record = this.blockTracker.startBlock(
+      startLine,
+      undefined,
+      marker ? () => marker.line : undefined,
+      outputStartLine,
+    );
+    this.attachBlockDecoration(record.id, marker);
+    const pending = this.unmatchedStartMeta.shift();
+    if (pending) {
+      if (pending.command !== null && pending.command.length > 0) {
+        record.command = pending.command;
+      }
+    } else {
+      this.awaitingStartMeta.push(record);
+      if (this.awaitingStartMeta.length > MAX_RETAINED_BLOCKS) {
+        this.awaitingStartMeta.shift();
+      }
+    }
+  }
+
+  private finishBlockSync(exitCode: number | null): void {
+    if (this.disposed || !this.blockTracker.getActive()) return;
+    const buf = this.term.buffer.active;
+    let endMarker: IMarker | undefined;
+    try {
+      endMarker = this.term.registerMarker(0);
+    } catch {
+      endMarker = undefined;
+    }
+    const endLine = endMarker && endMarker.line >= 0 ? endMarker.line : buf.baseY + buf.cursorY;
+    const finished = this.blockTracker.finishBlock(
+      endLine,
+      exitCode,
+      null,
+      undefined,
+      endMarker ? () => endMarker.line : undefined,
+    );
+    if (!finished) {
+      endMarker?.dispose();
+      return;
+    }
+    const visual = this.blockVisuals.get(finished.id);
+    if (visual) {
+      visual.endMarker = endMarker;
+      this.updateBlockVisual(finished);
+    } else {
+      endMarker?.dispose();
+    }
+
+    const pending = this.unmatchedEndMeta.shift();
+    if (pending) {
+      this.applyCommandEndMeta(finished, pending);
+    } else {
+      this.awaitingEndMeta.push(finished);
+      if (this.awaitingEndMeta.length > MAX_RETAINED_BLOCKS) {
+        this.awaitingEndMeta.shift();
+      }
+    }
+  }
+
+  private applyCommandEndMeta(block: BlockRecord, meta: PendingEndMeta): void {
+    if (block.exitCode === null && meta.exitCode !== null) {
+      block.exitCode = meta.exitCode;
+    }
+    if (meta.durationMs !== null) {
+      block.durationMs = meta.durationMs;
+    }
+    if (meta.command !== null && meta.command.length > 0) {
+      block.command = meta.command;
+    }
+    this.updateBlockVisual(block);
+    // Forward only the backend-redacted command so sensitive text never reaches OS notifications.
+    this.options.onCommandFinished?.({
+      exitCode: block.exitCode,
+      durationMs: block.durationMs,
+      command: meta.command,
+    });
+  }
+
   private attachBlockDecoration(blockId: number, marker?: IMarker): void {
     const visual: BlockVisual = {
       marker,
       failed: false,
-      tooltip: '命令运行中',
+      badge: null,
     };
     if (marker && marker.line >= 0) {
       try {
@@ -756,25 +974,37 @@ export class TerminalPane {
     this.blockVisuals.set(blockId, visual);
   }
 
-  private finalizeBlockDecoration(block: BlockRecord, endMarker?: IMarker): void {
+  private updateBlockVisual(block: BlockRecord): void {
     const visual = this.blockVisuals.get(block.id);
-    if (!visual) {
-      endMarker?.dispose();
-      return;
-    }
-    visual.endMarker = endMarker;
+    if (!visual) return;
     visual.failed = block.exitCode !== null && block.exitCode !== 0;
-    const parts: string[] = [];
-    if (block.exitCode !== null) {
-      parts.push(`退出码 ${block.exitCode}`);
-    }
-    const duration = formatDuration(block.durationMs);
-    if (duration) {
-      parts.push(duration);
-    }
-    visual.tooltip = parts.join(' · ');
+    visual.badge = formatBlockBadge(block.exitCode, block.durationMs);
     if (visual.decoration?.element) {
       this.applyBlockDecorationStyle(visual.decoration.element, visual);
+    }
+    if (!visual.badge) return;
+    if (!visual.badgeDecoration && visual.marker && visual.marker.line >= 0) {
+      try {
+        const badgeDecoration = this.term.registerDecoration({
+          marker: visual.marker,
+          anchor: 'right',
+          width: 1,
+          layer: 'top',
+        });
+        if (badgeDecoration) {
+          visual.badgeDecoration = badgeDecoration;
+          visual.badgeRenderDisposable = badgeDecoration.onRender((el) => {
+            this.applyBlockBadgeStyle(el, visual);
+          });
+          if (badgeDecoration.element) {
+            this.applyBlockBadgeStyle(badgeDecoration.element, visual);
+          }
+        }
+      } catch {
+        // Ignore decoration registration errors on edge buffer states.
+      }
+    } else if (visual.badgeDecoration?.element) {
+      this.applyBlockBadgeStyle(visual.badgeDecoration.element, visual);
     }
   }
 
@@ -782,11 +1012,38 @@ export class TerminalPane {
     el.style.borderLeft = `3px solid ${visual.failed ? BLOCK_COLOR_FAILED : BLOCK_COLOR_NORMAL}`;
     el.style.boxSizing = 'border-box';
     el.style.pointerEvents = 'none';
-    if (visual.tooltip) {
-      el.title = visual.tooltip;
-    } else {
-      el.removeAttribute('title');
+  }
+
+  private applyBlockBadgeStyle(el: HTMLElement, visual: BlockVisual): void {
+    el.style.pointerEvents = 'none';
+    el.style.overflow = 'visible';
+    if (!visual.badge) {
+      el.textContent = '';
+      visual.badgeEl = undefined;
+      return;
     }
+    let pill = visual.badgeEl;
+    if (!pill || pill.parentElement !== el) {
+      el.textContent = '';
+      pill = document.createElement('span');
+      pill.style.position = 'absolute';
+      pill.style.right = '6px';
+      pill.style.top = '50%';
+      pill.style.transform = 'translateY(-50%)';
+      pill.style.whiteSpace = 'nowrap';
+      pill.style.pointerEvents = 'none';
+      pill.style.padding = '0 6px';
+      pill.style.borderRadius = '3px';
+      pill.style.backgroundColor = '#0F172A';
+      pill.style.fontSize = '11px';
+      pill.style.lineHeight = '1.35';
+      pill.style.fontFamily = "'Cascadia Mono', 'Sarasa Mono SC', Consolas, monospace";
+      pill.style.opacity = '0.95';
+      el.appendChild(pill);
+      visual.badgeEl = pill;
+    }
+    pill.textContent = visual.badge.text;
+    pill.style.color = visual.badge.color;
   }
 
   private disposeBlockVisual(blockId: number): void {
@@ -795,6 +1052,9 @@ export class TerminalPane {
     this.blockVisuals.delete(blockId);
     visual.renderDisposable?.dispose();
     visual.decoration?.dispose();
+    visual.badgeRenderDisposable?.dispose();
+    visual.badgeDecoration?.dispose();
+    visual.badgeEl = undefined;
     visual.marker?.dispose();
     visual.endMarker?.dispose();
   }

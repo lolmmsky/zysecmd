@@ -102,6 +102,7 @@
 
   let nextIdCounter = 0;
   let windowFocused = true;
+  let notificationPermissionAsked = false;
   let statusTimer: ReturnType<typeof setTimeout> | null = null;
 
   let activeTab = $derived(tabs.find((t) => t.id === activeTabId) ?? null);
@@ -189,9 +190,14 @@
   async function sendLongCommandNotification(tabTitle: string, info: CommandFinishedInfo) {
     try {
       let granted = await isPermissionGranted();
-      if (!granted) {
-        const permission = await requestPermission();
-        granted = permission === 'granted';
+      if (!granted && !notificationPermissionAsked) {
+        const canAsk =
+          typeof Notification === 'undefined' || Notification.permission === 'default';
+        if (canAsk) {
+          notificationPermissionAsked = true;
+          const permission = await requestPermission();
+          granted = permission === 'granted';
+        }
       }
       if (!granted) return;
 
@@ -679,9 +685,13 @@
     }
 
     if (activeTabId === tabId) {
-      const nextTab = tabs[Math.min(idx, tabs.length - 1)];
+      const nextIdx = Math.min(idx, tabs.length - 1);
+      const nextTab = tabs[nextIdx];
+      if (nextTab.badge) {
+        tabs[nextIdx] = { ...nextTab, badge: false };
+      }
       activeTabId = nextTab.id;
-      setTabPanesActive(nextTab, true);
+      setTabPanesActive(tabs[nextIdx], true);
       focusLeaf(nextTab.activePaneId);
     }
   }
@@ -814,13 +824,15 @@
         return true;
       }
       const output = pane.getLastBlockOutput();
-      if (output !== null && output.length > 0) {
+      if (output === null) {
+        showTransientStatus('暂无可复制的命令输出');
+      } else if (output.length === 0) {
+        showTransientStatus('上一条命令无输出');
+      } else {
         void navigator.clipboard
           .writeText(output)
           .then(() => showTransientStatus('已复制上一条命令输出'))
           .catch(() => {});
-      } else {
-        showTransientStatus('暂无可复制的命令输出');
       }
       return true;
     }

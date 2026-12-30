@@ -93,7 +93,7 @@ pub fn pty_spawn(
     let privacy_filter = Arc::clone(&state.privacy_filter);
     let event_sink: EventSink = Arc::new(move |ctx: SessionEventCtx| {
         persist_shell_event(&history_store, &dir_store, &privacy_filter, &ctx);
-        emit_shell_event(&app, ctx);
+        emit_shell_event(&app, &privacy_filter, ctx);
     });
 
     state.pty_manager.spawn(
@@ -285,7 +285,15 @@ fn persist_shell_event(
     }
 }
 
-fn emit_shell_event(app: &AppHandle, ctx: SessionEventCtx) {
+fn redact_command_for_event(command: Option<String>, filter: &PrivacyFilter) -> Option<String> {
+    command.filter(|cmd| !filter.should_ignore(cmd))
+}
+
+fn emit_shell_event(
+    app: &AppHandle,
+    privacy_filter: &RwLock<PrivacyFilter>,
+    ctx: SessionEventCtx,
+) {
     let result = match ctx.event {
         ShellLifecycleEvent::PromptReady => app.emit_to(
             &ctx.window_label,
@@ -297,29 +305,35 @@ fn emit_shell_event(app: &AppHandle, ctx: SessionEventCtx) {
         ShellLifecycleEvent::CommandStart {
             command,
             started_at,
-        } => app.emit_to(
-            &ctx.window_label,
-            "shell://command-start",
-            CommandStartPayload {
-                pane_id: ctx.pane_id,
-                command,
-                started_at,
-            },
-        ),
+        } => {
+            let command = redact_command_for_event(command, &privacy_filter.read());
+            app.emit_to(
+                &ctx.window_label,
+                "shell://command-start",
+                CommandStartPayload {
+                    pane_id: ctx.pane_id,
+                    command,
+                    started_at,
+                },
+            )
+        }
         ShellLifecycleEvent::CommandEnd {
             exit_code,
             duration_ms,
             command,
-        } => app.emit_to(
-            &ctx.window_label,
-            "shell://command-end",
-            CommandEndPayload {
-                pane_id: ctx.pane_id,
-                exit_code,
-                duration_ms,
-                command,
-            },
-        ),
+        } => {
+            let command = redact_command_for_event(command, &privacy_filter.read());
+            app.emit_to(
+                &ctx.window_label,
+                "shell://command-end",
+                CommandEndPayload {
+                    pane_id: ctx.pane_id,
+                    exit_code,
+                    duration_ms,
+                    command,
+                },
+            )
+        }
         ShellLifecycleEvent::Cwd(cwd) => app.emit_to(
             &ctx.window_label,
             "shell://cwd",
@@ -457,5 +471,32 @@ mod tests {
         assert_eq!(dirs.len(), 1);
         assert_eq!(dirs[0].path, "L:\\aisoft\\rustcmd");
         assert_eq!(dirs[0].visit_count, 1);
+    }
+
+    #[test]
+    fn redact_command_for_event_hides_sensitive_and_leading_space_commands() {
+        let filter = PrivacyFilter::default_filter();
+
+        assert_eq!(
+            redact_command_for_event(Some("cargo test".to_string()), &filter),
+            Some("cargo test".to_string())
+        );
+        assert_eq!(redact_command_for_event(None, &filter), None);
+        assert_eq!(
+            redact_command_for_event(Some(" echo secret".to_string()), &filter),
+            None
+        );
+        assert_eq!(
+            redact_command_for_event(Some("export DB_PASSWORD=hunter2".to_string()), &filter),
+            None
+        );
+        assert_eq!(
+            redact_command_for_event(Some("curl -H token=abc".to_string()), &filter),
+            None
+        );
+        assert_eq!(
+            redact_command_for_event(Some("mysql -u root -p secret".to_string()), &filter),
+            None
+        );
     }
 }
