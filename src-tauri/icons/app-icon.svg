@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="32" y1="32" x2="992" y2="992" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="248" y1="312" x2="828" y2="768" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <clipPath id="tileClip">
+      <rect x="32" y="32" width="960" height="960" rx="224" />
+    </clipPath>
+  </defs>
+
+  <!-- Rounded-square obsidian background with transparent outer corners -->
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#bgGrad)" />
+
+  <!-- Subtle multi-pane / block accents clipped to the tile -->
+  <g clip-path="url(#tileClip)">
+    <!-- Subtle top hairline evoking tab/pane bar -->
+    <rect x="156" y="152" width="712" height="12" rx="6" fill="#334155" fill-opacity="0.45" />
+    <rect x="156" y="152" width="156" height="12" rx="6" fill="#2DD4BF" fill-opacity="0.24" />
+
+    <!-- Faint split-pane / command block bars on the left -->
+    <rect x="116" y="284" width="32" height="320" rx="16" fill="#2DD4BF" fill-opacity="0.18" />
+    <rect x="116" y="636" width="32" height="160" rx="16" fill="#2DD4BF" fill-opacity="0.18" />
+  </g>
+
+  <!-- Subtle inner border stroke -->
+  <rect x="38" y="38" width="948" height="948" rx="218" stroke="#334155" stroke-width="12" stroke-opacity="0.6" />
+
+  <!-- Geometric prompt chevron (>) -->
+  <path
+    d="M 292 356 L 496 540 L 292 724"
+    stroke="url(#accentGrad)"
+    stroke-width="88"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Horizontal cursor block (_) -->
+  <rect x="604" y="680" width="224" height="88" rx="44" fill="url(#accentGrad)" />
+</svg>
