@@ -4,7 +4,7 @@ use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEv
 use crate::shell::{ShellKind, ShellProfile};
 use crate::store::{
     now_unix_ms, DirHit, DirStore, Favorite, FavoritesStore, HistoryHit, HistoryStore,
-    PrivacyFilter,
+    LayoutSummary, LayoutsStore, PrivacyFilter,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -29,6 +29,7 @@ pub struct AppState {
     pub history_store: HistoryStore,
     pub dir_store: DirStore,
     pub favorites_store: FavoritesStore,
+    pub layouts_store: LayoutsStore,
     pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
 }
 
@@ -206,6 +207,34 @@ pub fn favorites_upsert(state: State<'_, AppState>, item: Favorite) -> AppResult
 #[tauri::command]
 pub fn favorites_delete(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     state.favorites_store.delete(id)
+}
+
+#[tauri::command]
+pub fn layout_save(state: State<'_, AppState>, name: String, json: String) -> AppResult<()> {
+    state.layouts_store.save(&name, &json, now_unix_ms())
+}
+
+#[tauri::command]
+pub fn layout_load(state: State<'_, AppState>, name: String) -> AppResult<Option<String>> {
+    state.layouts_store.load(&name)
+}
+
+#[tauri::command]
+pub fn layout_list(state: State<'_, AppState>) -> AppResult<Vec<LayoutSummary>> {
+    state.layouts_store.list()
+}
+
+#[tauri::command]
+pub fn layout_delete(state: State<'_, AppState>, name: String) -> AppResult<()> {
+    state.layouts_store.delete(&name)
+}
+
+#[tauri::command]
+pub fn window_take_bootstrap(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Option<WindowBootstrap> {
+    state.window_bootstrap.lock().remove(window.label())
 }
 
 pub fn create_app_window(

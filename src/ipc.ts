@@ -66,6 +66,16 @@ export interface Favorite {
   sortOrder: number;
 }
 
+export interface LayoutSummary {
+  name: string;
+  updatedAt: number;
+}
+
+export interface WindowBootstrap {
+  layoutName: string | null;
+  initialState: string | null;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -179,6 +189,26 @@ export async function favoritesUpsert(item: Favorite): Promise<Favorite> {
 
 export async function favoritesDelete(id: number): Promise<void> {
   return invoke<void>('favorites_delete', { id });
+}
+
+export async function layoutSave(name: string, json: string): Promise<void> {
+  return invoke<void>('layout_save', { name, json });
+}
+
+export async function layoutLoad(name: string): Promise<string | null> {
+  return invoke<string | null>('layout_load', { name });
+}
+
+export async function layoutList(): Promise<LayoutSummary[]> {
+  return invoke<LayoutSummary[]>('layout_list');
+}
+
+export async function layoutDelete(name: string): Promise<void> {
+  return invoke<void>('layout_delete', { name });
+}
+
+export async function windowTakeBootstrap(): Promise<WindowBootstrap | null> {
+  return invoke<WindowBootstrap | null>('window_take_bootstrap');
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {

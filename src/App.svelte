@@ -8,30 +8,42 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import {
     historyRecordBestEffort,
+    layoutLoad,
+    layoutSave,
     profilesList,
     ptyHasChildProcess,
     windowNew,
+    windowTakeBootstrap,
+    type Favorite,
     type ShellProfile,
+    type WindowBootstrap,
   } from './ipc';
   import { resolveAction } from './keymap';
   import PaneView from './layout/PaneView.svelte';
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
+  import CommandPalette from './overlays/CommandPalette.svelte';
   import DirJump from './overlays/DirJump.svelte';
   import Favorites from './overlays/Favorites.svelte';
   import { resolveCdShell, type CdShellKind } from './overlays/format';
   import HistorySearch from './overlays/HistorySearch.svelte';
+  import LaunchConfigs from './overlays/LaunchConfigs.svelte';
+  import { parseParams, prepareFavoriteCommand } from './overlays/template';
   import {
     adjustActiveSplit,
     closeLeaf,
     findLeaf,
+    hydrateTab,
     listLeaves,
     moveFocus,
+    serializeTab,
     setSplitRatio,
     splitLeaf,
     type FocusDir,
     type LeafNode,
     type PaneNode,
+    type SerializedPaneNode,
+    type SerializedTab,
     type SplitDir,
     type TabState,
   } from './layout/tree';
@@ -41,6 +53,18 @@
   type PendingClose =
     | { kind: 'pane'; tabId: string; leafId: string }
     | { kind: 'tab'; tabId: string };
+
+  type RestoreSessionMode = 'always' | 'ask' | 'never';
+
+  interface SerializedWindowLayout {
+    version: 1;
+    tabs: SerializedTab[];
+    activeTabIndex: number;
+  }
+
+  const LAST_SESSION_KEY = '__last_session__';
+  const AUTOSAVE_DEBOUNCE_MS = 2000;
+  const MAX_LAYOUT_DEPTH = 32;
 
   const HANDLED_ACTIONS = new Set([
     'new_tab',
@@ -73,6 +97,7 @@
     'copy_or_copy_block',
     'paste',
     'find',
+    'command_palette',
     'history_search',
     'dir_jump',
     'favorites',
@@ -83,6 +108,9 @@
   let activeTabId = $state('');
   let showStatusBar = $state(true);
   let notifyAfterSecs = $state(10);
+  let restoreSessionMode = $state<RestoreSessionMode>('always');
+  let pendingRestoreLayout = $state<SerializedWindowLayout | null>(null);
+  let bootComplete = $state(false);
   let warning = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
   let statusMessage = $state<string | null>(null);
@@ -92,6 +120,9 @@
   let searchMatchFound = $state<boolean | null>(null);
   let searchInputEl = $state<HTMLInputElement | undefined>();
 
+  let commandPaletteOpen = $state(false);
+  let launchConfigsOpen = $state(false);
+  let launchConfigsRef = $state<ReturnType<typeof LaunchConfigs> | undefined>();
   let historyOpen = $state(false);
   let dirJumpOpen = $state(false);
   let favoritesOpen = $state(false);
@@ -105,9 +136,14 @@
   const closingPanes = new Set<string>();
 
   let nextIdCounter = 0;
+  let windowLabel = 'main';
   let windowFocused = true;
   let notificationPermissionAsked = false;
   let statusTimer: ReturnType<typeof setTimeout> | null = null;
+  let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSavedLayoutJson = '';
+  let allowClose = false;
+  let closingInProgress = false;
 
   let activeTab = $derived(tabs.find((t) => t.id === activeTabId) ?? null);
   let activeLeaf = $derived(
@@ -237,8 +273,7 @@
     void sendLongCommandNotification(tab.title, info);
   }
 
-  function createLeaf(profile: string, cwd = ''): LeafNode {
-    const leafId = makeId('leaf');
+  function registerLeafPane(leafId: string, profile: string, cwd = ''): TerminalPane {
     const pane = new TerminalPane({
       profile,
       isCmdShell: isCmdProfile(profile),
@@ -264,6 +299,12 @@
       },
     });
     paneMap.set(leafId, pane);
+    return pane;
+  }
+
+  function createLeaf(profile: string, cwd = ''): LeafNode {
+    const leafId = makeId('leaf');
+    registerLeafPane(leafId, profile, cwd);
     return {
       kind: 'leaf',
       id: leafId,
@@ -272,6 +313,152 @@
       cwd,
       title: profile,
     };
+  }
+
+  function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  function isValidSerializedPaneNode(node: unknown, depth = 0): node is SerializedPaneNode {
+    if (depth > MAX_LAYOUT_DEPTH || !isPlainObject(node)) return false;
+    if (node.kind === 'leaf') {
+      return (
+        typeof node.profile === 'string' &&
+        node.profile.trim().length > 0 &&
+        typeof node.cwd === 'string' &&
+        typeof node.title === 'string'
+      );
+    }
+    if (node.kind === 'split') {
+      return (
+        (node.dir === 'h' || node.dir === 'v') &&
+        typeof node.ratio === 'number' &&
+        Number.isFinite(node.ratio) &&
+        isValidSerializedPaneNode(node.a, depth + 1) &&
+        isValidSerializedPaneNode(node.b, depth + 1)
+      );
+    }
+    return false;
+  }
+
+  function parseWindowLayout(raw: string | null): SerializedWindowLayout | null {
+    if (!raw) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!isPlainObject(parsed)) return null;
+    if (parsed.version !== 1) return null;
+    if (!Array.isArray(parsed.tabs) || parsed.tabs.length === 0) return null;
+    if (typeof parsed.activeTabIndex !== 'number' || !Number.isInteger(parsed.activeTabIndex)) {
+      return null;
+    }
+    for (const tab of parsed.tabs) {
+      if (!isPlainObject(tab)) return null;
+      if (typeof tab.title !== 'string') return null;
+      if (!isValidSerializedPaneNode(tab.root)) return null;
+    }
+    return {
+      version: 1,
+      tabs: parsed.tabs as SerializedTab[],
+      activeTabIndex: parsed.activeTabIndex,
+    };
+  }
+
+  function serializeCurrentLayout(): SerializedWindowLayout {
+    const activeIdx = tabs.findIndex((t) => t.id === activeTabId);
+    return {
+      version: 1,
+      tabs: tabs.map((t) => serializeTab(t)),
+      activeTabIndex: activeIdx >= 0 ? activeIdx : 0,
+    };
+  }
+
+  function getCurrentLayoutJson(): string {
+    return JSON.stringify(serializeCurrentLayout());
+  }
+
+  function hydrateSingleTab(sTab: SerializedTab, missingProfiles: Set<string>): TabState {
+    const tab = hydrateTab(sTab, () => makeId('node'));
+    const defaultProfile = getDefaultProfile();
+    for (const leaf of listLeaves(tab.root)) {
+      const exists = profiles.some((p) => p.name === leaf.profile);
+      if (!exists) {
+        missingProfiles.add(leaf.profile);
+        leaf.profile = defaultProfile;
+      }
+      registerLeafPane(leaf.id, leaf.profile, leaf.cwd);
+    }
+    const firstLeaf = findLeaf(tab.root, tab.activePaneId);
+    if (
+      tab.title.trim().length > 0 &&
+      firstLeaf &&
+      tab.title !== firstLeaf.profile &&
+      tab.title !== cwdBasename(firstLeaf.cwd)
+    ) {
+      customTitles.add(tab.id);
+    }
+    return tab;
+  }
+
+  function hydrateWindowLayout(layout: SerializedWindowLayout, append: boolean) {
+    closeSearch(false);
+    const missingProfiles = new Set<string>();
+    if (!append) {
+      for (const pane of paneMap.values()) {
+        pane.dispose();
+      }
+      paneMap.clear();
+      customTitles.clear();
+    }
+
+    const newTabs = layout.tabs.map((sTab) => hydrateSingleTab(sTab, missingProfiles));
+    const clampedIdx = Math.max(0, Math.min(layout.activeTabIndex, newTabs.length - 1));
+    const targetTab = newTabs[clampedIdx];
+
+    if (append) {
+      setTabPanesActive(activeTab, false);
+      tabs.push(...newTabs);
+    } else {
+      tabs = newTabs;
+    }
+
+    activeTabId = targetTab.id;
+    for (const tab of tabs) {
+      setTabPanesActive(tab, tab.id === targetTab.id);
+    }
+    focusLeaf(targetTab.activePaneId);
+
+    if (missingProfiles.size > 0) {
+      const names = [...missingProfiles].join('、');
+      warning = `找不到配置 "${names}"，已回退到 "${getDefaultProfile()}"`;
+    }
+  }
+
+  function handleAppendLayout(_name: string, json: string): string | null {
+    const layout = parseWindowLayout(json);
+    if (!layout) {
+      return '启动配置数据无效，无法追加';
+    }
+    hydrateWindowLayout(layout, true);
+    return null;
+  }
+
+  function handleRestoreLastSession() {
+    const layout = pendingRestoreLayout;
+    pendingRestoreLayout = null;
+    if (!layout) return;
+    hydrateWindowLayout(layout, false);
+    lastSavedLayoutJson = getCurrentLayoutJson();
+  }
+
+  function handleDismissRestore() {
+    pendingRestoreLayout = null;
+    if (activeTab) {
+      focusLeaf(activeTab.activePaneId);
+    }
   }
 
   function setTabPanesActive(tab: TabState | null | undefined, active: boolean) {
@@ -335,8 +522,11 @@
           activeTab &&
           activeTab.activePaneId === leafId &&
           !searchOpen &&
+          !commandPaletteOpen &&
+          !launchConfigsOpen &&
           !historyOpen &&
           !dirJumpOpen &&
+          !favoritesOpen &&
           !pendingClose
         ) {
           focusLeaf(leafId);
@@ -384,6 +574,8 @@
   }
 
   function closeOverlays(refocus = true) {
+    commandPaletteOpen = false;
+    launchConfigsOpen = false;
     historyOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
@@ -392,12 +584,36 @@
     }
   }
 
+  function toggleCommandPalette() {
+    if (commandPaletteOpen) {
+      closeOverlays(true);
+      return;
+    }
+    closeSearch(false);
+    launchConfigsOpen = false;
+    historyOpen = false;
+    dirJumpOpen = false;
+    favoritesOpen = false;
+    commandPaletteOpen = true;
+  }
+
+  function openLaunchConfigs() {
+    closeSearch(false);
+    commandPaletteOpen = false;
+    historyOpen = false;
+    dirJumpOpen = false;
+    favoritesOpen = false;
+    launchConfigsOpen = true;
+  }
+
   function toggleHistorySearch() {
     if (historyOpen) {
       closeOverlays(true);
       return;
     }
     closeSearch(false);
+    commandPaletteOpen = false;
+    launchConfigsOpen = false;
     dirJumpOpen = false;
     favoritesOpen = false;
     historyOpen = true;
@@ -409,6 +625,8 @@
       return;
     }
     closeSearch(false);
+    commandPaletteOpen = false;
+    launchConfigsOpen = false;
     historyOpen = false;
     favoritesOpen = false;
     dirJumpOpen = true;
@@ -420,9 +638,61 @@
       return;
     }
     closeSearch(false);
+    commandPaletteOpen = false;
+    launchConfigsOpen = false;
     historyOpen = false;
     dirJumpOpen = false;
     favoritesOpen = true;
+  }
+
+  function handlePaletteAction(actionId: string) {
+    closeOverlays(false);
+    if (actionId === 'launch_configs') {
+      openLaunchConfigs();
+      return;
+    }
+    if (actionId === 'open_settings') {
+      if (activeTab) focusLeaf(activeTab.activePaneId);
+      showTransientStatus('设置面板将在后续版本启用');
+      return;
+    }
+    const opensOverlay =
+      actionId === 'history_search' ||
+      actionId === 'favorites' ||
+      actionId === 'dir_jump' ||
+      actionId === 'find' ||
+      actionId === 'command_palette';
+    dispatchAction(actionId);
+    if (!opensOverlay && activeTab) {
+      focusLeaf(activeTab.activePaneId);
+    }
+  }
+
+  function handlePaletteNewTabProfile(profileName: string) {
+    closeOverlays(false);
+    createTab(profileName);
+  }
+
+  function handlePaletteOpenFavorite(fav: Favorite) {
+    closeOverlays(false);
+    if (parseParams(fav.template).length > 0) {
+      favoritesOpen = true;
+      return;
+    }
+    const prepared = prepareFavoriteCommand(fav.template, true);
+    if (!prepared.ok) {
+      errorMessage = prepared.reason;
+      if (activeTab) focusLeaf(activeTab.activePaneId);
+      return;
+    }
+    sendCommandToActivePane(prepared.command, true);
+  }
+
+  function handlePaletteOpenLaunchConfig(layoutName: string) {
+    closeOverlays(true);
+    void windowNew({ layoutName }).catch((err) => {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    });
   }
 
   function sendCommandToActivePane(command: string, execute: boolean) {
@@ -880,6 +1150,10 @@
       void openSearch();
       return true;
     }
+    if (action === 'command_palette') {
+      toggleCommandPalette();
+      return true;
+    }
     if (action === 'history_search') {
       toggleHistorySearch();
       return true;
@@ -923,7 +1197,16 @@
       return;
     }
 
-    if ((historyOpen || dirJumpOpen) && e.key === 'Escape') {
+    if (launchConfigsOpen && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!launchConfigsRef?.handleEscape()) {
+        closeOverlays(true);
+      }
+      return;
+    }
+
+    if ((commandPaletteOpen || historyOpen || dirJumpOpen) && e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       closeOverlays(true);
@@ -936,8 +1219,11 @@
     if (isUiEditable(e.target)) {
       if (
         (action === 'find' && searchOpen) ||
-        ((action === 'history_search' || action === 'dir_jump' || action === 'favorites') &&
-          (historyOpen || dirJumpOpen || favoritesOpen))
+        ((action === 'command_palette' ||
+          action === 'history_search' ||
+          action === 'dir_jump' ||
+          action === 'favorites') &&
+          (commandPaletteOpen || launchConfigsOpen || historyOpen || dirJumpOpen || favoritesOpen))
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -957,10 +1243,51 @@
     }
   }
 
+  $effect(() => {
+    if (
+      !bootComplete ||
+      windowLabel !== 'main' ||
+      pendingRestoreLayout !== null ||
+      tabs.length === 0
+    ) {
+      return;
+    }
+    const snapshotJson = JSON.stringify(serializeCurrentLayout());
+    if (snapshotJson === lastSavedLayoutJson) {
+      return;
+    }
+    if (autosaveTimer !== null) {
+      clearTimeout(autosaveTimer);
+    }
+    autosaveTimer = setTimeout(() => {
+      autosaveTimer = null;
+      if (windowLabel !== 'main' || pendingRestoreLayout !== null || tabs.length === 0) {
+        return;
+      }
+      const latestJson = JSON.stringify(serializeCurrentLayout());
+      if (latestJson === lastSavedLayoutJson) return;
+      void layoutSave(LAST_SESSION_KEY, latestJson)
+        .then(() => {
+          lastSavedLayoutJson = latestJson;
+        })
+        .catch((err) => {
+          console.warn('failed to autosave session:', err);
+        });
+    }, AUTOSAVE_DEBOUNCE_MS);
+
+    return () => {
+      if (autosaveTimer !== null) {
+        clearTimeout(autosaveTimer);
+        autosaveTimer = null;
+      }
+    };
+  });
+
   onMount(() => {
     window.addEventListener('keydown', onKeyDown, true);
     let cancelled = false;
     let unlistenFocus: (() => void) | null = null;
+    let unlistenClose: (() => void) | null = null;
 
     const onWinFocus = () => {
       windowFocused = true;
@@ -972,6 +1299,47 @@
     window.addEventListener('blur', onWinBlur);
 
     const currentWin = getCurrentWindow();
+    windowLabel = currentWin.label;
+
+    if (windowLabel === 'main') {
+      void currentWin
+        .onCloseRequested(async (event) => {
+          if (allowClose) return;
+          event.preventDefault();
+          if (closingInProgress) return;
+          closingInProgress = true;
+          if (autosaveTimer !== null) {
+            clearTimeout(autosaveTimer);
+            autosaveTimer = null;
+          }
+          if (bootComplete && pendingRestoreLayout === null && tabs.length > 0) {
+            const json = JSON.stringify(serializeCurrentLayout());
+            try {
+              await layoutSave(LAST_SESSION_KEY, json);
+              lastSavedLayoutJson = json;
+            } catch (err) {
+              console.warn('failed to save session on close:', err);
+            }
+          }
+          allowClose = true;
+          try {
+            await currentWin.close();
+          } catch (err) {
+            allowClose = false;
+            closingInProgress = false;
+            errorMessage = err instanceof Error ? err.message : String(err);
+          }
+        })
+        .then((unlisten) => {
+          if (cancelled) {
+            unlisten();
+          } else {
+            unlistenClose = unlisten;
+          }
+        })
+        .catch(() => {});
+    }
+
     void currentWin
       .isFocused()
       .then((focused) => {
@@ -1003,7 +1371,63 @@
           return;
         }
         profiles = detected;
-        createTab(getDefaultProfile());
+
+        let bootstrap: WindowBootstrap | null = null;
+        try {
+          bootstrap = await windowTakeBootstrap();
+        } catch (err) {
+          console.warn('window_take_bootstrap failed:', err);
+        }
+        if (cancelled) return;
+
+        if (bootstrap?.layoutName) {
+          let raw: string | null = null;
+          try {
+            raw = await layoutLoad(bootstrap.layoutName);
+          } catch (err) {
+            console.warn('failed to load bootstrap layout:', err);
+          }
+          if (cancelled) return;
+          const layout = parseWindowLayout(raw);
+          if (layout) {
+            hydrateWindowLayout(layout, false);
+          } else {
+            console.warn(`invalid or missing bootstrap layout: ${bootstrap.layoutName}`);
+            warning = `无法加载启动配置 "${bootstrap.layoutName}"，已打开默认终端`;
+            createTab(getDefaultProfile());
+          }
+        } else if (windowLabel === 'main') {
+          if (restoreSessionMode === 'never') {
+            createTab(getDefaultProfile());
+          } else {
+            let raw: string | null = null;
+            try {
+              raw = await layoutLoad(LAST_SESSION_KEY);
+            } catch (err) {
+              console.warn('failed to load last session:', err);
+            }
+            if (cancelled) return;
+            if (raw === null) {
+              createTab(getDefaultProfile());
+            } else {
+              const layout = parseWindowLayout(raw);
+              if (!layout) {
+                console.warn('corrupt __last_session__ layout; opening default tab');
+                warning = '上次会话布局无效，已打开默认终端';
+                createTab(getDefaultProfile());
+              } else if (restoreSessionMode === 'ask') {
+                createTab(getDefaultProfile());
+                pendingRestoreLayout = layout;
+              } else {
+                hydrateWindowLayout(layout, false);
+                lastSavedLayoutJson = getCurrentLayoutJson();
+              }
+            }
+          }
+        } else {
+          createTab(getDefaultProfile());
+        }
+        bootComplete = true;
       } catch (err) {
         if (!cancelled) {
           errorMessage = err instanceof Error ? err.message : String(err);
@@ -1018,6 +1442,8 @@
       window.removeEventListener('blur', onWinBlur);
       unlistenFocus?.();
       unlistenFocus = null;
+      unlistenClose?.();
+      unlistenClose = null;
     };
   });
 
@@ -1025,6 +1451,10 @@
     if (statusTimer !== null) {
       clearTimeout(statusTimer);
       statusTimer = null;
+    }
+    if (autosaveTimer !== null) {
+      clearTimeout(autosaveTimer);
+      autosaveTimer = null;
     }
     for (const pane of paneMap.values()) {
       pane.dispose();
@@ -1069,6 +1499,20 @@
       >
         ×
       </button>
+    </div>
+  {/if}
+
+  {#if pendingRestoreLayout}
+    <div class="notice-bar restore-bar" role="region" aria-label="会话恢复提示">
+      <span class="notice-text">检测到上次会话（{pendingRestoreLayout.tabs.length} 个标签页），是否恢复布局与目录？</span>
+      <div class="restore-actions">
+        <button type="button" class="restore-btn primary" onclick={handleRestoreLastSession}>
+          恢复上次会话
+        </button>
+        <button type="button" class="restore-btn" onclick={handleDismissRestore}>
+          忽略
+        </button>
+      </div>
     </div>
   {/if}
 
@@ -1169,6 +1613,27 @@
     />
   {/if}
 
+  {#if commandPaletteOpen}
+    <CommandPalette
+      {profiles}
+      onClose={() => closeOverlays(true)}
+      onRunAction={handlePaletteAction}
+      onNewTabProfile={handlePaletteNewTabProfile}
+      onOpenFavorite={handlePaletteOpenFavorite}
+      onOpenLaunchConfig={handlePaletteOpenLaunchConfig}
+    />
+  {/if}
+
+  {#if launchConfigsOpen}
+    <LaunchConfigs
+      bind:this={launchConfigsRef}
+      canSave={tabs.length > 0}
+      {getCurrentLayoutJson}
+      onAppendLayout={handleAppendLayout}
+      onClose={() => closeOverlays(true)}
+    />
+  {/if}
+
   {#if historyOpen && activeLeaf}
     <HistorySearch
       cwd={activeLeaf.cwd || null}
@@ -1250,6 +1715,46 @@
     background-color: rgba(69, 10, 10, 0.55);
     border-bottom-color: rgba(239, 68, 68, 0.45);
     color: #fca5a5;
+  }
+
+  .notice-bar.restore-bar {
+    background-color: rgba(15, 23, 42, 0.96);
+    border-bottom-color: rgba(45, 212, 191, 0.38);
+    color: var(--fg);
+  }
+
+  .restore-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .restore-btn {
+    padding: 3px 9px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background-color: var(--bg-elevated);
+    color: var(--fg-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
+  }
+
+  .restore-btn:hover {
+    color: var(--fg);
+    border-color: var(--fg-muted);
+  }
+
+  .restore-btn.primary {
+    border-color: rgba(45, 212, 191, 0.5);
+    background-color: rgba(45, 212, 191, 0.14);
+    color: var(--accent);
+  }
+
+  .restore-btn.primary:hover {
+    border-color: var(--accent);
+    background-color: rgba(45, 212, 191, 0.24);
   }
 
   .notice-text {
