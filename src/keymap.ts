@@ -142,3 +142,43 @@ export function resolveAction(
   }
   return defaultAction;
 }
+
+/**
+ * Returns a map from `actionId` to the active keybinding combo string,
+ * reflecting `overrides` (including unbinding via `''`) and `ctrlRTakeover`.
+ * When an action has both a default combo and an explicit override, the override wins.
+ */
+export function buildEffectiveShortcuts(
+  overrides: Record<string, string> = {},
+  ctrlRTakeover = true,
+): Map<string, string> {
+  const effectiveCombos = new Map<string, string>();
+  for (const [combo, action] of Object.entries(DEFAULT_KEYBINDINGS)) {
+    if (action === 'history_search' && combo === 'ctrl+r' && !ctrlRTakeover) {
+      continue;
+    }
+    effectiveCombos.set(combo, action);
+  }
+
+  const overrideActionCombos = new Map<string, string>();
+  for (const [rawCombo, action] of Object.entries(overrides)) {
+    const norm = normalizeComboString(rawCombo);
+    if (!norm) continue;
+    if (action === '') {
+      effectiveCombos.delete(norm);
+    } else {
+      effectiveCombos.set(norm, action);
+      if (!overrideActionCombos.has(action)) {
+        overrideActionCombos.set(action, norm);
+      }
+    }
+  }
+
+  const byAction = new Map<string, string>(overrideActionCombos);
+  for (const [combo, action] of effectiveCombos.entries()) {
+    if (!byAction.has(action)) {
+      byAction.set(action, combo);
+    }
+  }
+  return byAction;
+}

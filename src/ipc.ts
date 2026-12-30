@@ -436,6 +436,12 @@ export function onConfigChanged(handler: (config: AppConfig) => void): Promise<U
   return listen<AppConfig>('config://changed', (e) => handler(e.payload));
 }
 
+export function onDirFavoritesChanged(
+  handler: (items: DirFavorite[]) => void,
+): Promise<UnlistenFn> {
+  return listen<DirFavorite[]>('dir-favorites://changed', (e) => handler(e.payload));
+}
+
 export function onWindowHidden(handler: () => void): Promise<UnlistenFn> {
   return listen<void>('app://window-hidden', () => handler());
 }

@@ -272,25 +272,52 @@ pub fn dir_favorites_list(state: State<'_, AppState>) -> AppResult<Vec<DirFavori
     state.dir_favorites_store.list()
 }
 
+pub fn emit_dir_favorites_changed(app: &AppHandle, store: &DirFavoritesStore) {
+    let items = match store.list() {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!("failed to list dir_favorites for broadcast: {err}");
+            return;
+        }
+    };
+    let labels: Vec<String> = app.webview_windows().into_keys().collect();
+    for label in labels {
+        if let Err(err) = app.emit_to(&label, "dir-favorites://changed", &items) {
+            tracing::debug!("failed to emit dir-favorites://changed to {label}: {err}");
+        }
+    }
+}
+
 #[tauri::command]
-pub fn dir_favorites_upsert(state: State<'_, AppState>, item: DirFavorite) -> AppResult<DirFavorite> {
-    state.dir_favorites_store.upsert(item, now_unix_ms())
+pub fn dir_favorites_upsert(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item: DirFavorite,
+) -> AppResult<DirFavorite> {
+    let saved = state.dir_favorites_store.upsert(item, now_unix_ms())?;
+    emit_dir_favorites_changed(&app, &state.dir_favorites_store);
+    Ok(saved)
 }
 
 #[tauri::command]
 pub fn dir_favorites_toggle(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     name: Option<String>,
 ) -> AppResult<Option<DirFavorite>> {
-    state
+    let result = state
         .dir_favorites_store
-        .toggle(&path, name.as_deref(), now_unix_ms())
+        .toggle(&path, name.as_deref(), now_unix_ms())?;
+    emit_dir_favorites_changed(&app, &state.dir_favorites_store);
+    Ok(result)
 }
 
 #[tauri::command]
-pub fn dir_favorites_delete(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    state.dir_favorites_store.delete(id)
+pub fn dir_favorites_delete(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.dir_favorites_store.delete(id)?;
+    emit_dir_favorites_changed(&app, &state.dir_favorites_store);
+    Ok(())
 }
 
 #[tauri::command]

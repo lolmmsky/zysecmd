@@ -19,11 +19,18 @@
   interface Props {
     activeProfile: string;
     shellNames?: string[];
+    initialParamFavorite?: Favorite | null;
     onClose: () => void;
     onSelect: (command: string, execute: boolean) => void;
   }
 
-  let { activeProfile, shellNames = [], onClose, onSelect }: Props = $props();
+  let {
+    activeProfile,
+    shellNames = [],
+    initialParamFavorite = null,
+    onClose,
+    onSelect,
+  }: Props = $props();
 
   let items = $state<Favorite[]>([]);
   let loading = $state(false);
@@ -438,6 +445,9 @@
   onMount(() => {
     filterInputEl?.focus();
     void loadFavorites();
+    if (initialParamFavorite && parseParams(initialParamFavorite.template).length > 0) {
+      void chooseFavorite(initialParamFavorite, true);
+    }
   });
 
   onDestroy(() => {

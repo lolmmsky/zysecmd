@@ -16,6 +16,7 @@
     historyRecordBestEffort,
     layoutSave,
     onConfigChanged,
+    onDirFavoritesChanged,
     onOpenCwd,
     onQuitRequested,
     onWindowHidden,
@@ -181,6 +182,7 @@
   let dirBrowserOpen = $state(false);
   let favoritesOpen = $state(false);
   let favoritesRef = $state<ReturnType<typeof FavoritesType> | undefined>();
+  let pendingFavoriteForParams = $state<Favorite | null>(null);
   let settingsOpen = $state(false);
   let settingsInitialTab = $state<'general' | 'appearance'>('general');
   let settingsRef = $state<ReturnType<typeof SettingsType> | undefined>();
@@ -702,6 +704,7 @@
     dirJumpOpen = false;
     dirBrowserOpen = false;
     favoritesOpen = false;
+    pendingFavoriteForParams = null;
     settingsOpen = false;
     if (refocus && activeTab) {
       focusLeaf(activeTab.activePaneId);
@@ -862,6 +865,7 @@
   function handlePaletteOpenFavorite(fav: Favorite) {
     closeOverlays(false);
     if (parseParams(fav.template).length > 0) {
+      pendingFavoriteForParams = fav;
       void openOverlayLazy('favorites');
       return;
     }
@@ -1714,6 +1718,7 @@
     let unlistenFocus: (() => void) | null = null;
     let unlistenClose: (() => void) | null = null;
     let unlistenConfig: (() => void) | null = null;
+    let unlistenDirFavorites: (() => void) | null = null;
     let unlistenHidden: (() => void) | null = null;
     let unlistenShown: (() => void) | null = null;
     let unlistenOpenCwd: (() => void) | null = null;
@@ -1882,6 +1887,22 @@
         console.error('failed to register config://changed listener:', err);
       });
 
+    void onDirFavoritesChanged((items) => {
+      if (!cancelled) {
+        dirFavorites = items;
+      }
+    })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenDirFavorites = unlisten;
+        }
+      })
+      .catch((err) => {
+        console.error('failed to register dir-favorites://changed listener:', err);
+      });
+
     void (async () => {
       try {
         const boot = await appBootstrap();
@@ -1964,6 +1985,8 @@
       unlistenClose = null;
       unlistenConfig?.();
       unlistenConfig = null;
+      unlistenDirFavorites?.();
+      unlistenDirFavorites = null;
       unlistenHidden?.();
       unlistenHidden = null;
       unlistenShown?.();
@@ -2150,6 +2173,8 @@
   {#if commandPaletteOpen && CommandPaletteComp}
     <CommandPaletteComp
       {profiles}
+      keybindings={appConfig?.keybindings ?? {}}
+      ctrlRTakeover={appConfig?.history.ctrl_r_takeover ?? true}
       onClose={() => closeOverlays(true)}
       onRunAction={handlePaletteAction}
       onNewTabProfile={handlePaletteNewTabProfile}
@@ -2214,6 +2239,7 @@
       bind:this={favoritesRef}
       activeProfile={activeLeaf.profile}
       shellNames={profiles.map((p) => p.name)}
+      initialParamFavorite={pendingFavoriteForParams}
       onClose={() => closeOverlays(true)}
       onSelect={handleFavoriteSelect}
     />

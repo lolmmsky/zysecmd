@@ -9,7 +9,7 @@
     type LayoutSummary,
     type ShellProfile,
   } from '../ipc';
-  import { DEFAULT_KEYBINDINGS } from '../keymap';
+  import { buildEffectiveShortcuts } from '../keymap';
   import { parseParams } from './template';
 
   type PaletteCategory = 'action' | 'profile' | 'favorite' | 'dir' | 'layout';
@@ -26,6 +26,8 @@
 
   interface Props {
     profiles: ShellProfile[];
+    keybindings?: Record<string, string>;
+    ctrlRTakeover?: boolean;
     onClose: () => void;
     onRunAction: (actionId: string) => void;
     onNewTabProfile: (profileName: string) => void;
@@ -36,6 +38,8 @@
 
   let {
     profiles,
+    keybindings = {},
+    ctrlRTakeover = true,
     onClose,
     onRunAction,
     onNewTabProfile,
@@ -93,17 +97,14 @@
       .join('+');
   }
 
-  function buildShortcutByAction(): Map<string, string> {
-    const map = new Map<string, string>();
-    for (const [combo, actionId] of Object.entries(DEFAULT_KEYBINDINGS)) {
-      if (!map.has(actionId)) {
-        map.set(actionId, formatShortcut(combo));
-      }
+  let shortcutByAction = $derived.by(() => {
+    const raw = buildEffectiveShortcuts(keybindings, ctrlRTakeover);
+    const formatted = new Map<string, string>();
+    for (const [actionId, combo] of raw.entries()) {
+      formatted.set(actionId, formatShortcut(combo));
     }
-    return map;
-  }
-
-  const shortcutByAction = buildShortcutByAction();
+    return formatted;
+  });
 
   let query = $state('');
   let favorites = $state<Favorite[]>([]);

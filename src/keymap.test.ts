@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildEffectiveShortcuts,
   DEFAULT_KEYBINDINGS,
   normalizeCombo,
   resolveAction,
@@ -98,5 +99,27 @@ describe('keymap', () => {
     expect(
       resolveAction(ev({ key: 'r', ctrlKey: true }), { 'ctrl+r': 'history_search' }, false),
     ).toBe('history_search');
+  });
+
+  it('buildEffectiveShortcuts reflects defaults, ctrlRTakeover, unbinding, and rebinding', () => {
+    const defaults = buildEffectiveShortcuts({}, true);
+    expect(defaults.get('history_search')).toBe('ctrl+r');
+    expect(defaults.get('command_palette')).toBe('ctrl+shift+p');
+
+    const noTakeover = buildEffectiveShortcuts({}, false);
+    expect(noTakeover.has('history_search')).toBe(false);
+
+    const customized = buildEffectiveShortcuts(
+      {
+        'ctrl+f': '',
+        'ctrl+r': '',
+        'Control+K': 'history_search',
+        'Shift+Alt+P': 'command_palette',
+      },
+      true,
+    );
+    expect(customized.has('find')).toBe(false);
+    expect(customized.get('history_search')).toBe('ctrl+k');
+    expect(customized.get('command_palette')).toBe('alt+shift+p');
   });
 });
