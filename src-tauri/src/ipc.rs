@@ -8,7 +8,8 @@ use crate::pty::session::{DataSink, EventSink, SessionEventCtx, ShellLifecycleEv
 use crate::shell::{ShellKind, ShellProfile};
 use crate::store::{
     now_unix_ms, DirFavorite, DirFavoritesStore, DirHit, DirStore, Favorite, FavoritesStore,
-    HistoryHit, HistoryStore, LayoutSummary, LayoutsStore, PrivacyFilter, LAST_SESSION_KEY,
+    HistoryHit, HistoryStore, LayoutSummary, LayoutsStore, PrivacyFilter, SshHost, SshHostsStore,
+    LAST_SESSION_KEY,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -59,6 +60,7 @@ pub struct AppState {
     pub dir_store: DirStore,
     pub dir_favorites_store: DirFavoritesStore,
     pub favorites_store: FavoritesStore,
+    pub ssh_hosts_store: SshHostsStore,
     pub layouts_store: LayoutsStore,
     pub privacy_filter: Arc<RwLock<PrivacyFilter>>,
     pub capture_from_shell: Arc<AtomicBool>,
@@ -587,6 +589,102 @@ pub async fn clink_status() -> AppResult<bool> {
     tauri::async_runtime::spawn_blocking(crate::shell::detect_clink)
         .await
         .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to detect clink: {e}"))))
+}
+
+pub fn emit_ssh_hosts_changed(app: &AppHandle, store: &SshHostsStore) {
+    let items = match store.list() {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!("failed to list ssh_hosts for broadcast: {err}");
+            return;
+        }
+    };
+    let labels: Vec<String> = app.webview_windows().into_keys().collect();
+    for label in labels {
+        if let Err(err) = app.emit_to(&label, "ssh-hosts://changed", &items) {
+            tracing::debug!("failed to emit ssh-hosts://changed to {label}: {err}");
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn ssh_list_all(state: State<'_, AppState>) -> AppResult<crate::ssh::SshOverview> {
+    let store = state.ssh_hosts_store.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::ssh::load_ssh_overview(&store))
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to list ssh hosts: {e}"))))?
+}
+
+#[tauri::command]
+pub fn ssh_host_upsert(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item: SshHost,
+) -> AppResult<SshHost> {
+    let saved = state.ssh_hosts_store.upsert(item)?;
+    emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn ssh_host_delete(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.ssh_hosts_store.delete(id)?;
+    emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn pty_spawn_ssh(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    target: crate::ssh::SshConnectTarget,
+    cols: u16,
+    rows: u16,
+    on_data: Channel<InvokeResponseBody>,
+) -> AppResult<SpawnResult> {
+    let ssh_bin = crate::ssh::resolve_ssh_binary()
+        .ok_or_else(|| AppError::NotFound("未检测到 OpenSSH (ssh) 客户端".to_string()))?;
+    let (profile, saved_id) =
+        crate::ssh::build_ssh_launch_profile(&target, &state.ssh_hosts_store, &ssh_bin)?;
+
+    let data_sink: DataSink =
+        Arc::new(move |chunk: Vec<u8>| on_data.send(InvokeResponseBody::Raw(chunk)).is_ok());
+
+    let history_store = state.history_store.clone();
+    let dir_store = state.dir_store.clone();
+    let privacy_filter = Arc::clone(&state.privacy_filter);
+    let capture_from_shell = Arc::clone(&state.capture_from_shell);
+    let app_for_events = app.clone();
+    let event_sink: EventSink = Arc::new(move |ctx: SessionEventCtx| {
+        // SSH sessions do not emit local shell history directly into local command history,
+        // and remote OSC 7 paths must not pollute local StatusBar / Git / Explorer state.
+        let _ = (&history_store, &dir_store, &capture_from_shell);
+        if !matches!(ctx.event, ShellLifecycleEvent::Cwd(_)) {
+            emit_shell_event(&app_for_events, &privacy_filter, ctx);
+        }
+    });
+
+    let result = state.pty_manager.spawn(
+        window.label().to_string(),
+        &profile,
+        None,
+        cols,
+        rows,
+        data_sink,
+        event_sink,
+    )?;
+
+    if let Some(id) = saved_id {
+        if let Err(err) = state.ssh_hosts_store.touch_connected(id, now_unix_ms()) {
+            tracing::warn!("failed to update last_connected_at for ssh host {id}: {err}");
+        } else {
+            emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
+        }
+    }
+
+    Ok(result)
 }
 
 pub fn create_app_window(

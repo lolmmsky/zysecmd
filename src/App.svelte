@@ -34,6 +34,7 @@
     type GitInfo,
     type RestoreSessionMode,
     type ShellProfile,
+    type SshConnectTarget,
   } from './ipc';
   import { resolveAction } from './keymap';
   import PaneView from './layout/PaneView.svelte';
@@ -47,6 +48,7 @@
   import { buildCdCommand, resolveCdShell, type CdShellKind } from './overlays/format';
   import type HistorySearchType from './overlays/HistorySearch.svelte';
   import type LaunchConfigsType from './overlays/LaunchConfigs.svelte';
+  import type SshManagerType from './overlays/SshManager.svelte';
   import { parseParams, prepareFavoriteCommand } from './overlays/template';
   import {
     adjustActiveSplit,
@@ -101,6 +103,7 @@
     'history_search',
     'dir_jump',
     'favorites',
+    'ssh_manager',
     'open_settings',
   ]);
 
@@ -139,6 +142,7 @@
     'history_search',
     'dir_jump',
     'favorites',
+    'ssh_manager',
     'open_settings',
   ]);
 
@@ -170,6 +174,7 @@
     | 'dirJump'
     | 'dirBrowser'
     | 'favorites'
+    | 'sshManager'
     | 'settings';
 
   let CommandPaletteComp = $state.raw<typeof CommandPaletteType | null>(null);
@@ -178,6 +183,7 @@
   let DirJumpComp = $state.raw<typeof DirJumpType | null>(null);
   let DirBrowserComp = $state.raw<typeof DirBrowserType | null>(null);
   let FavoritesComp = $state.raw<typeof FavoritesType | null>(null);
+  let SshManagerComp = $state.raw<typeof SshManagerType | null>(null);
   let SettingsComp = $state.raw<typeof SettingsType | null>(null);
 
   let commandPaletteOpen = $state(false);
@@ -190,6 +196,8 @@
   let favoritesOpen = $state(false);
   let favoritesRef = $state<ReturnType<typeof FavoritesType> | undefined>();
   let pendingFavoriteForParams = $state<Favorite | null>(null);
+  let sshManagerOpen = $state(false);
+  let sshManagerRef = $state<ReturnType<typeof SshManagerType> | undefined>();
   let settingsOpen = $state(false);
   let settingsInitialTab = $state<'general' | 'appearance'>('general');
   let settingsRef = $state<ReturnType<typeof SettingsType> | undefined>();
@@ -203,6 +211,7 @@
   let pendingDroppedDir = $state<string | null>(null);
 
   const paneMap = new Map<string, TerminalPane>();
+  const sshLeafTargets = new Map<string, { label: string; target: SshConnectTarget }>();
   const customTitles = new Set<string>();
   const closingTabs = new Set<string>();
   const closingPanes = new Set<string>();
@@ -503,11 +512,44 @@
     };
   }
 
+  function sanitizeSerializedNode(
+    liveNode: PaneNode,
+    sNode: SerializedPaneNode,
+    fallbackProfile: string,
+  ): SerializedPaneNode {
+    if (liveNode.kind === 'leaf' && sNode.kind === 'leaf') {
+      if (sshLeafTargets.has(liveNode.id)) {
+        return {
+          kind: 'leaf',
+          profile: fallbackProfile,
+          cwd: '',
+          title: fallbackProfile,
+        };
+      }
+      return sNode;
+    }
+    if (liveNode.kind === 'split' && sNode.kind === 'split') {
+      return {
+        ...sNode,
+        a: sanitizeSerializedNode(liveNode.a, sNode.a, fallbackProfile),
+        b: sanitizeSerializedNode(liveNode.b, sNode.b, fallbackProfile),
+      };
+    }
+    return sNode;
+  }
+
   function serializeCurrentLayout(): SerializedWindowLayout {
     const activeIdx = tabs.findIndex((t) => t.id === activeTabId);
+    const fallbackProfile = getDefaultProfile();
     return {
       version: 1,
-      tabs: tabs.map((t) => serializeTab(t)),
+      tabs: tabs.map((t) => {
+        const sTab = serializeTab(t);
+        return {
+          ...sTab,
+          root: sanitizeSerializedNode(t.root, sTab.root, fallbackProfile),
+        };
+      }),
       activeTabIndex: activeIdx >= 0 ? activeIdx : 0,
     };
   }
@@ -621,6 +663,7 @@
   }
 
   function disposePane(leafId: string) {
+    sshLeafTargets.delete(leafId);
     const pane = paneMap.get(leafId);
     if (pane) {
       paneMap.delete(leafId);
@@ -720,6 +763,7 @@
       dirJumpOpen ||
       dirBrowserOpen ||
       favoritesOpen ||
+      sshManagerOpen ||
       settingsOpen
     );
   }
@@ -733,6 +777,7 @@
     dirJumpOpen = false;
     dirBrowserOpen = false;
     favoritesOpen = false;
+    sshManagerOpen = false;
     pendingFavoriteForParams = null;
     pendingDroppedDir = null;
     settingsOpen = false;
@@ -776,6 +821,11 @@
             FavoritesComp = (await import('./overlays/Favorites.svelte')).default;
           }
           break;
+        case 'sshManager':
+          if (!SshManagerComp) {
+            SshManagerComp = (await import('./overlays/SshManager.svelte')).default;
+          }
+          break;
         case 'settings':
           if (!SettingsComp) {
             SettingsComp = (await import('./settings/Settings.svelte')).default;
@@ -802,6 +852,7 @@
     dirJumpOpen = kind === 'dirJump';
     dirBrowserOpen = kind === 'dirBrowser';
     favoritesOpen = kind === 'favorites';
+    sshManagerOpen = kind === 'sshManager';
     if (kind === 'settings' && settingsTab) {
       settingsInitialTab = settingsTab;
     }
@@ -852,6 +903,14 @@
     void openOverlayLazy('favorites');
   }
 
+  function toggleSshManager() {
+    if (sshManagerOpen || loadingOverlay === 'sshManager') {
+      closeOverlays(true);
+      return;
+    }
+    void openOverlayLazy('sshManager');
+  }
+
   function openSettings(tab: 'general' | 'appearance' = 'general') {
     if (!appConfig) {
       showTransientStatus('配置尚未加载，请稍后再试');
@@ -877,6 +936,7 @@
     const opensOverlay =
       actionId === 'history_search' ||
       actionId === 'favorites' ||
+      actionId === 'ssh_manager' ||
       actionId === 'dir_jump' ||
       actionId === 'find' ||
       actionId === 'command_palette' ||
@@ -1022,6 +1082,9 @@
     }
     const tabId = tab.id;
     const leafId = leaf.id;
+    if (sshLeafTargets.has(leafId)) {
+      return { ok: false, reason: 'SSH 会话不支持本地目录栏跳转' };
+    }
     const profile = leaf.profile;
     const leafCwd = leaf.cwd;
     const pane = paneMap.get(leafId);
@@ -1170,6 +1233,67 @@
     focusLeaf(leaf.id);
   }
 
+  function createSshTab(label: string, target: SshConnectTarget) {
+    const leafId = makeId('leaf');
+    const title = label.trim() || 'ssh';
+    const pane = new TerminalPane({
+      profile: 'ssh',
+      isCmdShell: false,
+      sshTarget: target,
+      cwd: null,
+      autoFocus: false,
+      appearance: getCurrentAppearance(),
+      onWarning: (msg) => {
+        warning = msg;
+      },
+      onCwd: (nextCwd) => {
+        handleLeafCwd(leafId, nextCwd);
+      },
+      onCommandFinished: (info) => {
+        handleCommandFinished(leafId, info);
+      },
+      onExit: () => {
+        if (activeTab?.activePaneId === leafId) {
+          pane.focus();
+        }
+      },
+      shouldClaimKey: (e) => {
+        const action = resolveAction(
+          e,
+          appConfig?.keybindings ?? {},
+          appConfig?.history.ctrl_r_takeover ?? true,
+        );
+        return action !== null && HANDLED_ACTIONS.has(action);
+      },
+    });
+    paneMap.set(leafId, pane);
+    sshLeafTargets.set(leafId, { label: title, target });
+
+    const leaf: LeafNode = {
+      kind: 'leaf',
+      id: leafId,
+      paneId: '',
+      profile: 'ssh',
+      cwd: '',
+      title,
+    };
+    const tab: TabState = {
+      id: makeId('tab'),
+      title,
+      root: leaf,
+      activePaneId: leafId,
+      zoomedPaneId: null,
+      badge: false,
+    };
+    customTitles.add(tab.id);
+    closeOverlays(false);
+    closeSearch(false);
+    setTabPanesActive(activeTab, false);
+    tabs.push(tab);
+    activeTabId = tab.id;
+    focusLeaf(leafId);
+  }
+
   function renameTab(tabId: string, title: string) {
     const idx = tabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
@@ -1202,6 +1326,11 @@
   function duplicateTabCwd(tabId: string) {
     const leaf = getTabActiveLeaf(tabId);
     if (leaf) {
+      const sshInfo = sshLeafTargets.get(leaf.id);
+      if (sshInfo) {
+        createSshTab(sshInfo.label, sshInfo.target);
+        return;
+      }
       createTab(leaf.profile, leaf.cwd);
     } else {
       createTab();
@@ -1287,7 +1416,9 @@
     const currentLeaf = findLeaf(activeTab.root, activeTab.activePaneId);
     if (!currentLeaf) return;
 
-    const newLeaf = createLeaf(currentLeaf.profile, currentLeaf.cwd);
+    const newLeaf = sshLeafTargets.has(currentLeaf.id)
+      ? createLeaf(getDefaultProfile(), '')
+      : createLeaf(currentLeaf.profile, currentLeaf.cwd);
     const nextRoot = splitLeaf(activeTab.root, currentLeaf.id, dir, newLeaf, () =>
       makeId('split'),
     );
@@ -1711,6 +1842,10 @@
       toggleFavorites();
       return true;
     }
+    if (action === 'ssh_manager') {
+      toggleSshManager();
+      return true;
+    }
     if (action === 'open_settings') {
       toggleSettings();
       return true;
@@ -1749,6 +1884,15 @@
       e.preventDefault();
       e.stopPropagation();
       if (!favoritesRef?.handleEscape()) {
+        closeOverlays(true);
+      }
+      return;
+    }
+
+    if (sshManagerOpen && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!sshManagerRef?.handleEscape()) {
         closeOverlays(true);
       }
       return;
@@ -1806,6 +1950,7 @@
       dirJumpOpen ||
       dirBrowserOpen ||
       favoritesOpen ||
+      sshManagerOpen ||
       settingsOpen;
 
     if (isUiEditable(e.target)) {
@@ -1840,11 +1985,12 @@
   $effect(() => {
     const cwd = activeLeaf?.cwd.trim() ?? '';
     const profile = activeLeaf?.profile ?? '';
+    const isSsh = activeLeaf ? sshLeafTargets.has(activeLeaf.id) : false;
     void gitRefreshTick;
     if (windowHidden) {
       return;
     }
-    if (!cwd || isWslProfile(profile)) {
+    if (!cwd || isSsh || isWslProfile(profile)) {
       gitRefreshSeq += 1;
       activeGitInfo = null;
       if (gitRefreshTimer !== null) {
@@ -2296,6 +2442,7 @@
         });
       }}
       onOpenSettings={(tab) => openSettings(tab ?? 'general')}
+      onOpenSsh={toggleSshManager}
       onReorderTab={reorderTab}
       onDuplicateTabCwd={duplicateTabCwd}
       onOpenTabInExplorer={openTabInExplorer}
@@ -2499,6 +2646,7 @@
       onOpenFavorite={handlePaletteOpenFavorite}
       onOpenLaunchConfig={handlePaletteOpenLaunchConfig}
       onSelectDir={handlePaletteSelectDir}
+      onConnectSsh={createSshTab}
     />
   {/if}
 
@@ -2560,6 +2708,14 @@
       initialParamFavorite={pendingFavoriteForParams}
       onClose={() => closeOverlays(true)}
       onSelect={handleFavoriteSelect}
+    />
+  {/if}
+
+  {#if sshManagerOpen && SshManagerComp}
+    <SshManagerComp
+      bind:this={sshManagerRef}
+      onClose={() => closeOverlays(true)}
+      onConnect={createSshTab}
     />
   {/if}
 

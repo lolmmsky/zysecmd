@@ -13,6 +13,7 @@
     onNewTab: (profile?: string) => void;
     onNewWindow: () => void;
     onOpenSettings?: (tab?: 'general' | 'appearance') => void;
+    onOpenSsh?: () => void;
     onReorderTab?: (fromIndex: number, toIndex: number) => void;
     onDuplicateTabCwd?: (tabId: string) => void;
     onOpenTabInExplorer?: (tabId: string) => void;
@@ -34,6 +35,7 @@
     onNewTab,
     onNewWindow,
     onOpenSettings,
+    onOpenSsh,
     onReorderTab,
     onDuplicateTabCwd,
     onOpenTabInExplorer,
@@ -409,6 +411,21 @@
   </div>
 
   <div class="tab-bar-actions">
+    {#if onOpenSsh}
+      <button
+        type="button"
+        class="icon-btn settings-btn"
+        title="SSH 主机管理 (Ctrl+Shift+S)"
+        aria-label="SSH 主机管理"
+        onclick={() => {
+          closeMenu();
+          closeTabMenu();
+          onOpenSsh();
+        }}
+      >
+        <span class="settings-label">SSH</span>
+      </button>
+    {/if}
     <button
       type="button"
       class="icon-btn settings-btn"
@@ -464,6 +481,21 @@
       <span class="menu-item-name">新建窗口</span>
       <span class="menu-item-hint">Ctrl+Shift+N</span>
     </button>
+
+    {#if onOpenSsh}
+      <button
+        type="button"
+        role="menuitem"
+        class="menu-item"
+        onclick={() => {
+          closeMenu();
+          onOpenSsh();
+        }}
+      >
+        <span class="menu-item-name">SSH 主机管理</span>
+        <span class="menu-item-hint">Ctrl+Shift+S</span>
+      </button>
+    {/if}
 
     <div class="menu-separator" role="separator"></div>
 

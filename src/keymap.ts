@@ -37,6 +37,7 @@ export const DEFAULT_KEYBINDINGS: Record<string, string> = {
   'ctrl+r': 'history_search',
   'ctrl+shift+r': 'favorites',
   'ctrl+shift+g': 'dir_jump',
+  'ctrl+shift+s': 'ssh_manager',
   'ctrl+arrowup': 'prev_block',
   'ctrl+arrowdown': 'next_block',
   'ctrl+shift+c': 'copy_or_copy_block',

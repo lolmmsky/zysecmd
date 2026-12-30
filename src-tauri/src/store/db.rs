@@ -54,6 +54,22 @@ CREATE TABLE IF NOT EXISTS layouts (
   json        TEXT    NOT NULL,
   updated_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ssh_hosts (
+  id                INTEGER PRIMARY KEY,
+  name              TEXT    NOT NULL,
+  host              TEXT    NOT NULL,
+  port              INTEGER NOT NULL DEFAULT 22,
+  user              TEXT,
+  identity_file     TEXT,
+  proxy_jump        TEXT,
+  extra_args        TEXT,
+  group_name        TEXT,
+  tags              TEXT,
+  notes             TEXT,
+  last_connected_at INTEGER,
+  sort_order        INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 #[derive(Clone)]
@@ -166,6 +182,7 @@ mod tests {
             "dir_favorites",
             "favorites",
             "layouts",
+            "ssh_hosts",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),

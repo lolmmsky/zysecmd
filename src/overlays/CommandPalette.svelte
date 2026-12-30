@@ -4,15 +4,19 @@
     dirFavoritesList,
     favoritesList,
     layoutList,
+    sshListAll,
     type DirFavorite,
     type Favorite,
     type LayoutSummary,
     type ShellProfile,
+    type SshConfigEntry,
+    type SshConnectTarget,
+    type SshHost,
   } from '../ipc';
   import { buildEffectiveShortcuts } from '../keymap';
   import { parseParams } from './template';
 
-  type PaletteCategory = 'action' | 'profile' | 'favorite' | 'dir' | 'layout';
+  type PaletteCategory = 'action' | 'profile' | 'ssh' | 'favorite' | 'dir' | 'layout';
 
   interface PaletteItem {
     id: string;
@@ -34,6 +38,7 @@
     onOpenFavorite: (fav: Favorite) => void;
     onOpenLaunchConfig: (layoutName: string) => void;
     onSelectDir?: (path: string) => void;
+    onConnectSsh?: (label: string, target: SshConnectTarget) => void;
   }
 
   let {
@@ -46,6 +51,7 @@
     onOpenFavorite,
     onOpenLaunchConfig,
     onSelectDir,
+    onConnectSsh,
   }: Props = $props();
 
   const ACTION_DEFS: ReadonlyArray<{ id: string; label: string; keywords: string }> = [
@@ -60,6 +66,7 @@
     { id: 'history_search', label: '历史搜索', keywords: 'history search ctrl+r' },
     { id: 'favorites', label: '收藏命令 / 工作流', keywords: 'favorites workflows' },
     { id: 'dir_jump', label: '常用目录跳转', keywords: 'dir jump directory cd' },
+    { id: 'ssh_manager', label: 'SSH 主机管理', keywords: 'ssh remote host server connect' },
     { id: 'launch_configs', label: '启动配置', keywords: 'launch configs layout template' },
     { id: 'find', label: '在当前窗格输出中查找', keywords: 'find search output' },
     { id: 'prev_block', label: '跳转到上一条命令', keywords: 'prev previous block' },
@@ -72,6 +79,7 @@
   const CATEGORY_LABELS: Record<PaletteCategory, string> = {
     action: '动作',
     profile: '配置',
+    ssh: 'SSH',
     favorite: '收藏',
     dir: '目录',
     layout: '布局',
@@ -110,6 +118,8 @@
   let favorites = $state<Favorite[]>([]);
   let dirFavorites = $state<DirFavorite[]>([]);
   let layouts = $state<LayoutSummary[]>([]);
+  let sshSaved = $state<SshHost[]>([]);
+  let sshConfigHosts = $state<SshConfigEntry[]>([]);
   let selectedIndex = $state(0);
   let inputEl = $state<HTMLInputElement | undefined>();
   let listEl = $state<HTMLDivElement | undefined>();
@@ -187,6 +197,34 @@
         subtitle: profile.command,
         keywords: `profile shell ${profile.name} ${profile.command}`,
         run: () => onNewTabProfile(profile.name),
+      });
+    }
+
+    for (const host of sshSaved) {
+      if (host.id === null) continue;
+      const endpoint = `${host.user ? `${host.user}@` : ''}${host.host}${host.port !== 22 ? `:${host.port}` : ''}`;
+      const id = host.id;
+      out.push({
+        id: `ssh-saved:${id}`,
+        category: 'ssh',
+        label: `SSH: ${host.name}`,
+        subtitle: endpoint,
+        shortcut: host.groupName ?? undefined,
+        keywords: `ssh connect ${host.name} ${host.host} ${host.user ?? ''} ${host.groupName ?? ''} ${host.tags ?? ''}`,
+        run: () => onConnectSsh?.(host.name, { kind: 'saved', id }),
+      });
+    }
+
+    for (const entry of sshConfigHosts) {
+      const endpoint = `${entry.user ? `${entry.user}@` : ''}${entry.hostName ?? entry.alias}${entry.port && entry.port !== 22 ? `:${entry.port}` : ''}`;
+      out.push({
+        id: `ssh-cfg:${entry.alias}`,
+        category: 'ssh',
+        label: `SSH: ${entry.alias}`,
+        subtitle: endpoint,
+        shortcut: entry.sourceFile,
+        keywords: `ssh config alias ${entry.alias} ${entry.hostName ?? ''} ${entry.user ?? ''}`,
+        run: () => onConnectSsh?.(entry.alias, { kind: 'configAlias', alias: entry.alias }),
       });
     }
 
@@ -286,20 +324,27 @@
 
   onMount(() => {
     inputEl?.focus();
-    void Promise.allSettled([favoritesList(), dirFavoritesList(), layoutList()]).then(
-      ([favRes, dirFavRes, layoutRes]) => {
-        if (destroyed) return;
-        if (favRes.status === 'fulfilled') {
-          favorites = favRes.value;
-        }
-        if (dirFavRes.status === 'fulfilled') {
-          dirFavorites = dirFavRes.value;
-        }
-        if (layoutRes.status === 'fulfilled') {
-          layouts = layoutRes.value;
-        }
-      },
-    );
+    void Promise.allSettled([
+      favoritesList(),
+      dirFavoritesList(),
+      layoutList(),
+      sshListAll(),
+    ]).then(([favRes, dirFavRes, layoutRes, sshRes]) => {
+      if (destroyed) return;
+      if (favRes.status === 'fulfilled') {
+        favorites = favRes.value;
+      }
+      if (dirFavRes.status === 'fulfilled') {
+        dirFavorites = dirFavRes.value;
+      }
+      if (layoutRes.status === 'fulfilled') {
+        layouts = layoutRes.value;
+      }
+      if (sshRes.status === 'fulfilled') {
+        sshSaved = sshRes.value.saved;
+        sshConfigHosts = sshRes.value.configHosts;
+      }
+    });
   });
 
   onDestroy(() => {
@@ -512,6 +557,12 @@
     color: var(--accent-alt);
     border-color: rgba(56, 189, 248, 0.35);
     background-color: rgba(56, 189, 248, 0.08);
+  }
+
+  .category-chip.cat-ssh {
+    color: #f9a8d4;
+    border-color: rgba(244, 114, 182, 0.35);
+    background-color: rgba(244, 114, 182, 0.08);
   }
 
   .category-chip.cat-favorite {

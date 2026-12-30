@@ -16,8 +16,10 @@ import {
   ptyKill,
   ptyResize,
   ptySpawn,
+  ptySpawnSsh,
   ptyWrite,
   type CursorStyle,
+  type SshConnectTarget,
 } from '../ipc';
 import { BUILTIN_THEMES, type TerminalTheme } from '../settings/themes';
 import { BlockTracker, formatDuration, type BlockRecord } from './blocks';
@@ -115,6 +117,7 @@ export interface AppearanceOptions {
 export interface TerminalPaneOptions {
   profile: string;
   isCmdShell?: boolean;
+  sshTarget?: SshConnectTarget;
   cwd?: string | null;
   hostEl?: HTMLElement;
   autoFocus?: boolean;
@@ -464,13 +467,20 @@ export class TerminalPane {
       }
       this.unlistenCommandEnd = unlistenCommandEnd;
 
-      const result = await ptySpawn(
-        this.options.profile,
-        this.options.cwd ?? null,
-        initialCols,
-        initialRows,
-        (bytes) => this.enqueueWrite(bytes),
-      );
+      const result = this.options.sshTarget
+        ? await ptySpawnSsh(
+            this.options.sshTarget,
+            initialCols,
+            initialRows,
+            (bytes) => this.enqueueWrite(bytes),
+          )
+        : await ptySpawn(
+            this.options.profile,
+            this.options.cwd ?? null,
+            initialCols,
+            initialRows,
+            (bytes) => this.enqueueWrite(bytes),
+          );
 
       if (this.disposed) {
         void ptyKill(result.paneId).catch(() => {});

@@ -41,13 +41,14 @@ describe('keymap', () => {
     expect(DEFAULT_KEYBINDINGS['ctrl+r']).toBe('history_search');
     expect(DEFAULT_KEYBINDINGS['ctrl+shift+r']).toBe('favorites');
     expect(DEFAULT_KEYBINDINGS['ctrl+shift+g']).toBe('dir_jump');
+    expect(DEFAULT_KEYBINDINGS['ctrl+shift+s']).toBe('ssh_manager');
     expect(DEFAULT_KEYBINDINGS['ctrl+arrowup']).toBe('prev_block');
     expect(DEFAULT_KEYBINDINGS['ctrl+arrowdown']).toBe('next_block');
     expect(DEFAULT_KEYBINDINGS['ctrl+shift+c']).toBe('copy_or_copy_block');
     expect(DEFAULT_KEYBINDINGS['ctrl+shift+v']).toBe('paste');
     expect(DEFAULT_KEYBINDINGS['ctrl+f']).toBe('find');
     expect(DEFAULT_KEYBINDINGS['ctrl+,']).toBe('open_settings');
-    expect(Object.keys(DEFAULT_KEYBINDINGS)).toHaveLength(35);
+    expect(Object.keys(DEFAULT_KEYBINDINGS)).toHaveLength(36);
   });
 
   it('normalizeCombo orders modifiers as ctrl+alt+shift+<key>, lowercases, maps space, and ignores bare modifiers', () => {

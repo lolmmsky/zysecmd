@@ -195,6 +195,9 @@ fn apply_hotkey_on_main_thread(next: Option<HotKey>, label: &str) -> AppResult<(
     MANAGER.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(state) = guard.as_mut() else {
+            if next.is_none() {
+                return Ok(());
+            }
             return Err(AppError::Config(
                 "全局快捷键管理器尚未初始化或当前环境不支持".to_string(),
             ));

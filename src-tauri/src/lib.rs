@@ -8,6 +8,7 @@ pub mod hotkey;
 pub mod ipc;
 pub mod pty;
 pub mod shell;
+pub mod ssh;
 pub mod store;
 
 use crate::config::{validate_config, ConfigManager};
@@ -16,7 +17,7 @@ use crate::pty::manager::PtyManager;
 use crate::shell::{detect_profiles, materialize_scripts};
 use crate::store::{
     now_unix_ms, Db, DirFavoritesStore, DirStore, FavoritesStore, HistoryStore, LayoutsStore,
-    PrivacyFilter,
+    PrivacyFilter, SshHostsStore,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -139,6 +140,7 @@ pub fn run() {
     let dir_store = DirStore::new(db.clone());
     let dir_favorites_store = DirFavoritesStore::new(db.clone());
     let favorites_store = FavoritesStore::new(db.clone());
+    let ssh_hosts_store = SshHostsStore::new(db.clone());
     let layouts_store = LayoutsStore::new(db);
     let config_manager = Arc::new(
         ConfigManager::load_or_create_with(&data_dir, detect_profiles)
@@ -189,6 +191,7 @@ pub fn run() {
         dir_store,
         dir_favorites_store,
         favorites_store,
+        ssh_hosts_store,
         layouts_store,
         privacy_filter: Arc::new(RwLock::new(privacy_filter)),
         capture_from_shell: Arc::new(AtomicBool::new(initial_cfg.history.capture_from_shell)),
@@ -431,6 +434,10 @@ pub fn run() {
             ipc::fs_inspect_paths,
             ipc::git_info,
             ipc::clink_status,
+            ipc::ssh_list_all,
+            ipc::ssh_host_upsert,
+            ipc::ssh_host_delete,
+            ipc::pty_spawn_ssh,
         ])
         .build(tauri::generate_context!())
         .expect("error while building zysecmd");

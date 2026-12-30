@@ -210,6 +210,45 @@ export interface DroppedPathInfo {
   isDir: boolean;
 }
 
+export interface SshHost {
+  id: number | null;
+  name: string;
+  host: string;
+  port: number;
+  user: string | null;
+  identityFile: string | null;
+  proxyJump: string | null;
+  extraArgs: string | null;
+  groupName: string | null;
+  tags: string | null;
+  notes: string | null;
+  lastConnectedAt: number | null;
+  sortOrder: number;
+}
+
+export interface SshConfigEntry {
+  alias: string;
+  hostName: string | null;
+  user: string | null;
+  port: number | null;
+  identityFile: string | null;
+  proxyJump: string | null;
+  sourceFile: string;
+}
+
+export type SshConnectTarget =
+  | { kind: 'saved'; id: number }
+  | { kind: 'configAlias'; alias: string }
+  | { kind: 'quick'; host: string; port: number | null; user: string | null };
+
+export interface SshOverview {
+  saved: SshHost[];
+  configHosts: SshConfigEntry[];
+  sshAvailable: boolean;
+  sshPath: string | null;
+  configPath: string | null;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -434,6 +473,41 @@ export async function gitInfo(cwd: string): Promise<GitInfo | null> {
 
 export async function clinkStatus(): Promise<boolean> {
   return invoke<boolean>('clink_status');
+}
+
+export async function sshListAll(): Promise<SshOverview> {
+  return invoke<SshOverview>('ssh_list_all');
+}
+
+export async function sshHostUpsert(item: SshHost): Promise<SshHost> {
+  return invoke<SshHost>('ssh_host_upsert', { item });
+}
+
+export async function sshHostDelete(id: number): Promise<void> {
+  return invoke<void>('ssh_host_delete', { id });
+}
+
+export async function ptySpawnSsh(
+  target: SshConnectTarget,
+  cols: number,
+  rows: number,
+  onChunk: (bytes: Uint8Array) => void,
+): Promise<SpawnResult> {
+  const onData = new Channel<ArrayBuffer | ArrayBufferView | number[]>();
+  onData.onmessage = (payload) => {
+    onChunk(toUint8Array(payload));
+  };
+
+  return invoke<SpawnResult>('pty_spawn_ssh', {
+    target,
+    cols,
+    rows,
+    onData,
+  });
+}
+
+export function onSshHostsChanged(handler: (items: SshHost[]) => void): Promise<UnlistenFn> {
+  return listen<SshHost[]>('ssh-hosts://changed', (e) => handler(e.payload));
 }
 
 export function onPromptReady(handler: (event: PromptReadyEvent) => void): Promise<UnlistenFn> {
