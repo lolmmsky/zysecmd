@@ -1,0 +1,167 @@
+use crate::error::{AppError, AppResult};
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS command_runs (
+  id          INTEGER PRIMARY KEY,
+  command     TEXT    NOT NULL,
+  cwd         TEXT,
+  shell       TEXT    NOT NULL,
+  exit_code   INTEGER,
+  started_at  INTEGER NOT NULL,
+  duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_runs_started ON command_runs(started_at);
+
+CREATE TABLE IF NOT EXISTS commands (
+  command     TEXT    PRIMARY KEY,
+  run_count   INTEGER NOT NULL,
+  fail_count  INTEGER NOT NULL,
+  last_used   INTEGER NOT NULL,
+  last_cwd    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dirs (
+  path        TEXT    PRIMARY KEY,
+  visit_count INTEGER NOT NULL,
+  last_visit  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS favorites (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT    NOT NULL,
+  template    TEXT    NOT NULL,
+  description TEXT,
+  tags        TEXT,
+  shell       TEXT,
+  sort_order  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS layouts (
+  name        TEXT    PRIMARY KEY,
+  json        TEXT    NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+"#;
+
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<Mutex<Connection>>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path).map_err(|e| AppError::Db(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| AppError::Db(e.to_string()))?;
+        migrate(&conn)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory().map_err(|e| AppError::Db(e.to_string()))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        migrate(&conn)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> AppResult<T>) -> AppResult<T> {
+        let mut conn = self.inner.lock();
+        f(&mut conn)
+    }
+}
+
+fn migrate(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(SCHEMA_SQL)
+        .map_err(|e| AppError::Db(e.to_string()))
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn normalize_path_key(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    while s.ends_with('/') {
+        let is_posix_root = s.len() == 1;
+        let bytes = s.as_bytes();
+        let is_win_drive_root =
+            s.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if is_posix_root || is_win_drive_root {
+            break;
+        }
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_key_handles_slashes_case_and_roots() {
+        assert_eq!(normalize_path_key(r"L:\aisoft\rustcmd"), "l:/aisoft/rustcmd");
+        assert_eq!(normalize_path_key("l:/aisoft/rustcmd/"), "l:/aisoft/rustcmd");
+        assert_eq!(normalize_path_key("l:/aisoft/rustcmd///"), "l:/aisoft/rustcmd");
+        assert_eq!(normalize_path_key(r"C:\"), "c:/");
+        assert_eq!(normalize_path_key("C:///"), "c:/");
+        assert_eq!(normalize_path_key("/"), "/");
+        assert_eq!(normalize_path_key("///"), "/");
+    }
+
+    #[test]
+    fn open_in_memory_creates_all_tables_and_index() {
+        let db = Db::open_in_memory().expect("in-memory db should open");
+        let names: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name",
+                    )
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| AppError::Db(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .expect("query sqlite_master");
+
+        for expected in [
+            "command_runs",
+            "idx_runs_started",
+            "commands",
+            "dirs",
+            "favorites",
+            "layouts",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing schema object {expected} in {names:?}"
+            );
+        }
+    }
+}

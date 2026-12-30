@@ -2,6 +2,7 @@ pub mod error;
 pub mod ipc;
 pub mod pty;
 pub mod shell;
+pub mod store;
 
 use crate::ipc::{AppState, WindowBootstrap};
 use crate::pty::manager::PtyManager;
