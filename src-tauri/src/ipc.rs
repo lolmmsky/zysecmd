@@ -529,6 +529,13 @@ pub async fn fs_resolve_dir(path: String, base_cwd: Option<String>) -> AppResult
 }
 
 #[tauri::command]
+pub async fn fs_inspect_paths(paths: Vec<String>) -> AppResult<Vec<crate::fs_browse::DroppedPathInfo>> {
+    tauri::async_runtime::spawn_blocking(move || crate::fs_browse::inspect_dropped_paths(&paths))
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to inspect paths: {e}"))))
+}
+
+#[tauri::command]
 pub async fn git_info(cwd: String) -> AppResult<Option<crate::git_info::GitInfo>> {
     tauri::async_runtime::spawn_blocking(move || crate::git_info::inspect_git_info(&cwd))
         .await

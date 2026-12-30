@@ -77,3 +77,73 @@ export function normalizePathKey(path: string): string {
   }
   return s.toLowerCase();
 }
+
+function stripAsciiControlChars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
+const POSIX_NEEDS_QUOTE_RE = /[\s'"$`\\;|&<>()!*?[\]{}#~]/;
+const PWSH_NEEDS_QUOTE_RE = /[\s'"\u2018-\u201b$`&|;<>(){}[\]@#,~]/;
+const CMD_NEEDS_QUOTE_RE = /[\s&|<>^()%!;,=]/;
+
+/**
+ * Formats dropped local file/folder paths for safe pasting into the active shell.
+ */
+export function formatDroppedPaths(
+  paths: readonly string[],
+  shellKind: 'cmd' | 'pwsh' | 'bash',
+  isWsl = false,
+): string {
+  const formatted: string[] = [];
+
+  for (const raw of paths) {
+    const clean = stripAsciiControlChars(raw).trim();
+    if (!clean) continue;
+
+    if (isWsl) {
+      const wslPath = windowsPathToWsl(clean) ?? clean;
+      if (POSIX_NEEDS_QUOTE_RE.test(wslPath)) {
+        formatted.push(`'${wslPath.replace(/'/g, "'\\''")}'`);
+      } else {
+        formatted.push(wslPath);
+      }
+      continue;
+    }
+
+    if (shellKind === 'bash') {
+      const normalized = WINDOWS_DRIVE_RE.test(clean) ? clean.replace(/\\/g, '/') : clean;
+      if (POSIX_NEEDS_QUOTE_RE.test(normalized)) {
+        formatted.push(`'${normalized.replace(/'/g, "'\\''")}'`);
+      } else {
+        formatted.push(normalized);
+      }
+      continue;
+    }
+
+    if (shellKind === 'pwsh') {
+      if (PWSH_NEEDS_QUOTE_RE.test(clean)) {
+        formatted.push(`'${clean.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`);
+      } else {
+        formatted.push(clean);
+      }
+      continue;
+    }
+
+    const cmdSafe = clean.replace(/"/g, '');
+    if (!cmdSafe) continue;
+    if (CMD_NEEDS_QUOTE_RE.test(cmdSafe)) {
+      formatted.push(`"${cmdSafe}"`);
+    } else {
+      formatted.push(cmdSafe);
+    }
+  }
+
+  return formatted.join(' ');
+}

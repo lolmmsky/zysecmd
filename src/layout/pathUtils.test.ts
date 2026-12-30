@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { normalizePathKey, splitPathSegments, windowsPathToWsl } from './pathUtils';
+import {
+  formatDroppedPaths,
+  normalizePathKey,
+  splitPathSegments,
+  windowsPathToWsl,
+} from './pathUtils';
 
 describe('splitPathSegments', () => {
   it('splits standard Windows paths', () => {
@@ -98,5 +103,35 @@ describe('normalizePathKey', () => {
     expect(normalizePathKey('C:///')).toBe('c:/');
     expect(normalizePathKey('/')).toBe('/');
     expect(normalizePathKey('///')).toBe('/');
+  });
+});
+
+describe('formatDroppedPaths', () => {
+  it('quotes cmd paths when containing spaces or metacharacters and strips embedded quotes', () => {
+    expect(formatDroppedPaths(['L:\\a\\b.txt', 'C:\\My Docs\\a&b.txt'], 'cmd')).toBe(
+      'L:\\a\\b.txt "C:\\My Docs\\a&b.txt"',
+    );
+    expect(formatDroppedPaths(['C:\\bad"name\\x.txt', 'C:\\dir\nname'], 'cmd')).toBe(
+      'C:\\badname\\x.txt C:\\dirname',
+    );
+  });
+
+  it('escapes PowerShell single quotes including Unicode curly quotes', () => {
+    expect(
+      formatDroppedPaths(["C:\\Users\\o'brien\\file.txt", 'C:\\a\u2019b.txt', 'C:\\plain.txt'], 'pwsh'),
+    ).toBe("'C:\\Users\\o''brien\\file.txt' 'C:\\a\u2019\u2019b.txt' C:\\plain.txt");
+  });
+
+  it('formats bash and WSL paths with POSIX single quoting', () => {
+    expect(formatDroppedPaths(["D:\\My Dir\\o'brien.sh", 'D:\\simple\\a.txt'], 'bash', false)).toBe(
+      "'D:/My Dir/o'\\''brien.sh' D:/simple/a.txt",
+    );
+    expect(formatDroppedPaths(["D:\\My Dir\\o'brien.sh", 'L:\\plain\\a.txt'], 'bash', true)).toBe(
+      "'/mnt/d/My Dir/o'\\''brien.sh' /mnt/l/plain/a.txt",
+    );
+  });
+
+  it('skips empty entries after stripping control characters', () => {
+    expect(formatDroppedPaths(['', '\x00\x1b', '   ', 'C:\\ok.txt'], 'cmd')).toBe('C:\\ok.txt');
   });
 });

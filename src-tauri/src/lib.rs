@@ -425,6 +425,7 @@ pub fn run() {
             ipc::autostart_set,
             ipc::fs_list_dir,
             ipc::fs_resolve_dir,
+            ipc::fs_inspect_paths,
             ipc::git_info,
         ])
         .build(tauri::generate_context!())

@@ -204,6 +204,11 @@ export interface GitInfo {
   detached: boolean;
 }
 
+export interface DroppedPathInfo {
+  path: string;
+  isDir: boolean;
+}
+
 function toUint8Array(payload: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
   if (payload instanceof ArrayBuffer) {
     return new Uint8Array(payload);
@@ -416,6 +421,10 @@ export async function fsResolveDir(
   baseCwd: string | null = null,
 ): Promise<string> {
   return invoke<string>('fs_resolve_dir', { path, baseCwd });
+}
+
+export async function fsInspectPaths(paths: string[]): Promise<DroppedPathInfo[]> {
+  return invoke<DroppedPathInfo[]>('fs_inspect_paths', { paths });
 }
 
 export async function gitInfo(cwd: string): Promise<GitInfo | null> {

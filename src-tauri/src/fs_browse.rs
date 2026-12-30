@@ -34,6 +34,13 @@ pub struct DirListing {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedPathInfo {
+    pub path: String,
+    pub is_dir: bool,
+}
+
 /// Strips Windows verbatim prefixes (`\\?\UNC\` and `\\?\`) for clean display paths.
 pub fn strip_verbatim_prefix(path: &str) -> &str {
     path.strip_prefix(r"\\?\UNC\")
@@ -387,6 +394,51 @@ pub(crate) fn list_directory_with_options(
     })
 }
 
+/// Validates dropped OS paths against local-path safety checks (blocking UNC,
+/// device paths, ADS colons, control chars, and unsafe symlink targets) and
+/// reports whether each existing entry is a directory.
+pub fn inspect_dropped_paths(paths: &[String]) -> Vec<DroppedPathInfo> {
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let candidate = match raw.trim().strip_prefix(r"\\?\") {
+            Some(rest) if has_windows_drive_prefix(rest) => rest,
+            Some(_) => continue,
+            None => raw.as_str(),
+        };
+        let Ok(safe) = validate_safe_local_path(candidate) else {
+            continue;
+        };
+        let path = Path::new(safe);
+        let Ok(sym_meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        let is_dir = if sym_meta.file_type().is_symlink() {
+            let Ok(target) = fs::read_link(path) else {
+                continue;
+            };
+            if !is_safe_link_target(&target) {
+                continue;
+            }
+            match fs::metadata(path) {
+                Ok(meta) => meta.is_dir(),
+                Err(_) => continue,
+            }
+        } else if sym_meta.is_dir() {
+            true
+        } else if sym_meta.is_file() {
+            false
+        } else {
+            continue;
+        };
+
+        out.push(DroppedPathInfo {
+            path: format_display_path(path),
+            is_dir,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +709,43 @@ mod tests {
         assert!(is_safe_link_target(Path::new(r"\\?\C:\Users\demo")));
         assert!(is_safe_link_target(Path::new(r"C:\Users\demo")));
         assert!(is_safe_link_target(Path::new(r"..\sibling")));
+    }
+
+    #[test]
+    fn inspect_dropped_paths_classifies_entries_and_filters_unsafe_inputs() {
+        let root = TempDir::new("zysecmd-drop-test");
+        let dir = root.path.join("folder");
+        let file = root.path.join("note.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "hi").unwrap();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let file_str = file.to_string_lossy().into_owned();
+        let verbatim_file = if cfg!(windows) {
+            format!(r"\\?\{file_str}")
+        } else {
+            file_str.clone()
+        };
+
+        let inputs = vec![
+            dir_str.clone(),
+            file_str.clone(),
+            verbatim_file,
+            r"\\evil\share\file.txt".to_string(),
+            r"\\?\UNC\evil\share\file.txt".to_string(),
+            r"\\.\pipe\zyse".to_string(),
+            r"C:\dir:stream".to_string(),
+            "C:\\bad\npath".to_string(),
+            root.path.join("missing.txt").to_string_lossy().into_owned(),
+        ];
+
+        let res = inspect_dropped_paths(&inputs);
+        assert_eq!(res.len(), 3);
+        assert!(res[0].is_dir);
+        assert_eq!(PathBuf::from(&res[0].path), dir);
+        assert!(!res[1].is_dir);
+        assert_eq!(PathBuf::from(&res[1].path), file);
+        assert!(!res[2].is_dir);
+        assert!(!res[2].path.starts_with(r"\\?\"));
     }
 }

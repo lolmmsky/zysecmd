@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     isPermissionGranted,
@@ -12,6 +13,7 @@
     dirFavoritesDelete,
     dirFavoritesToggle,
     dirFavoritesUpsert,
+    fsInspectPaths,
     fsResolveDir,
     gitInfo,
     historyRecordBestEffort,
@@ -35,7 +37,7 @@
   } from './ipc';
   import { resolveAction } from './keymap';
   import PaneView from './layout/PaneView.svelte';
-  import { normalizePathKey, windowsPathToWsl } from './layout/pathUtils';
+  import { formatDroppedPaths, normalizePathKey, windowsPathToWsl } from './layout/pathUtils';
   import StatusBar from './layout/StatusBar.svelte';
   import TabBar from './layout/TabBar.svelte';
   import type CommandPaletteType from './overlays/CommandPalette.svelte';
@@ -197,6 +199,8 @@
   let dirFavorites = $state<DirFavorite[]>([]);
   let activeGitInfo = $state<GitInfo | null>(null);
   let gitRefreshTick = $state(0);
+  let dragHovering = $state(false);
+  let pendingDroppedDir = $state<string | null>(null);
 
   const paneMap = new Map<string, TerminalPane>();
   const customTitles = new Set<string>();
@@ -707,6 +711,19 @@
     searchInputEl?.select();
   }
 
+  function isAnyOverlayOpen(): boolean {
+    return (
+      loadingOverlay !== null ||
+      commandPaletteOpen ||
+      launchConfigsOpen ||
+      historyOpen ||
+      dirJumpOpen ||
+      dirBrowserOpen ||
+      favoritesOpen ||
+      settingsOpen
+    );
+  }
+
   function closeOverlays(refocus = true) {
     overlayLoadToken += 1;
     loadingOverlay = null;
@@ -717,6 +734,7 @@
     dirBrowserOpen = false;
     favoritesOpen = false;
     pendingFavoriteForParams = null;
+    pendingDroppedDir = null;
     settingsOpen = false;
     if (refocus && activeTab) {
       focusLeaf(activeTab.activePaneId);
@@ -1085,7 +1103,27 @@
         : pane.findPrevious(searchQuery);
   }
 
+  function pastePathsToActivePane(paths: string[]) {
+    const leaf = activeLeaf;
+    const pane = leaf ? paneMap.get(leaf.id) : null;
+    if (!leaf || !pane) return;
+    const formatted = formatDroppedPaths(
+      paths,
+      resolveProfileShellKind(leaf.profile),
+      isWslProfile(leaf.profile),
+    );
+    if (!formatted) {
+      showTransientStatus('已拦截不安全的路径');
+      return;
+    }
+    if (pane.sendInput(formatted)) {
+      focusLeaf(leaf.id);
+      showTransientStatus(paths.length === 1 ? '已粘贴路径' : `已粘贴 ${paths.length} 个路径`);
+    }
+  }
+
   function selectTab(tabId: string) {
+    pendingDroppedDir = null;
     if (tabId === activeTabId) {
       if (activeTab) {
         if (activeTab.badge) {
@@ -1699,6 +1737,14 @@
       return;
     }
 
+    if (pendingDroppedDir !== null && e.key === 'Escape' && !isAnyOverlayOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      pendingDroppedDir = null;
+      if (activeTab) focusLeaf(activeTab.activePaneId);
+      return;
+    }
+
     if (favoritesOpen && e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -1890,6 +1936,7 @@
     let unlistenShown: (() => void) | null = null;
     let unlistenOpenCwd: (() => void) | null = null;
     let unlistenQuitRequested: (() => void) | null = null;
+    let unlistenDragDrop: (() => void) | null = null;
 
     const onWinFocus = () => {
       windowFocused = true;
@@ -2070,6 +2117,47 @@
         console.error('failed to register dir-favorites://changed listener:', err);
       });
 
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (cancelled) return;
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          dragHovering = !isAnyOverlayOpen() && pendingClose === null && tabs.length > 0;
+        } else if (payload.type === 'leave') {
+          dragHovering = false;
+        } else if (payload.type === 'drop') {
+          dragHovering = false;
+          if (!activeLeaf || isAnyOverlayOpen() || pendingClose !== null) return;
+          void fsInspectPaths(payload.paths)
+            .then((items) => {
+              if (cancelled || !activeLeaf) return;
+              if (items.length === 0) {
+                showTransientStatus('已拦截不安全的路径');
+                return;
+              }
+              if (items.length === 1 && items[0].isDir) {
+                pendingDroppedDir = items[0].path;
+              } else {
+                pendingDroppedDir = null;
+                pastePathsToActivePane(items.map((item) => item.path));
+              }
+            })
+            .catch(() => {
+              if (!cancelled) showTransientStatus('无法读取拖入的路径');
+            });
+        }
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenDragDrop = unlisten;
+        }
+      })
+      .catch((err) => {
+        console.error('failed to register drag-drop listener:', err);
+      });
+
     void (async () => {
       try {
         const boot = await appBootstrap();
@@ -2162,6 +2250,8 @@
       unlistenOpenCwd = null;
       unlistenQuitRequested?.();
       unlistenQuitRequested = null;
+      unlistenDragDrop?.();
+      unlistenDragDrop = null;
     };
   });
 
@@ -2325,6 +2415,54 @@
         >
           ×
         </button>
+      </div>
+    {/if}
+
+    {#if dragHovering}
+      <div class="drop-overlay" aria-hidden="true">
+        <div class="drop-overlay-card">松开以粘贴路径或切换目录</div>
+      </div>
+    {/if}
+
+    {#if pendingDroppedDir}
+      <div class="dropped-dir-bar" role="region" aria-label="拖入目录操作">
+        <span class="dropped-dir-label" title={pendingDroppedDir}>
+          目录：{pendingDroppedDir}
+        </span>
+        <div class="dropped-dir-actions">
+          <button
+            type="button"
+            class="restore-btn primary"
+            onclick={() => {
+              const target = pendingDroppedDir;
+              pendingDroppedDir = null;
+              if (target) void navigateActivePaneToDir(target);
+            }}
+          >
+            切换到此目录
+          </button>
+          <button
+            type="button"
+            class="restore-btn"
+            onclick={() => {
+              const target = pendingDroppedDir;
+              pendingDroppedDir = null;
+              if (target) pastePathsToActivePane([target]);
+            }}
+          >
+            粘贴路径
+          </button>
+          <button
+            type="button"
+            class="restore-btn"
+            onclick={() => {
+              pendingDroppedDir = null;
+              if (activeTab) focusLeaf(activeTab.activePaneId);
+            }}
+          >
+            取消
+          </button>
+        </div>
       </div>
     {/if}
 
@@ -2648,6 +2786,64 @@
     font-size: 12px;
     pointer-events: none;
     box-shadow: 0 6px 18px rgba(2, 6, 23, 0.55);
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 6px;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px dashed var(--accent);
+    border-radius: 8px;
+    background-color: rgba(15, 23, 42, 0.58);
+    pointer-events: none;
+  }
+
+  .drop-overlay-card {
+    padding: 10px 18px;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background-color: var(--bg-elevated);
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 12px 32px rgba(2, 6, 23, 0.6);
+  }
+
+  .dropped-dir-bar {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    z-index: 28;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    border: 1px solid rgba(45, 212, 191, 0.45);
+    border-radius: 6px;
+    background-color: rgba(15, 23, 42, 0.96);
+    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.62);
+  }
+
+  .dropped-dir-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--fg);
+  }
+
+  .dropped-dir-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .modal-backdrop {
