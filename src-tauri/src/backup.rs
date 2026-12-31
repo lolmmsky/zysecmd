@@ -65,7 +65,11 @@ pub struct BackupImportReport {
 pub fn export_backup(db: &Db, config: &AppConfig, now_ms: i64) -> AppResult<String> {
     let favorites = FavoritesStore::new(db.clone()).list()?;
     let dir_favorites = DirFavoritesStore::new(db.clone()).list()?;
-    let ssh_hosts = SshHostsStore::new(db.clone()).list()?;
+    let mut ssh_hosts = SshHostsStore::new(db.clone()).list()?;
+    for host in &mut ssh_hosts {
+        // Never export saved-password metadata or secrets in plaintext backups.
+        host.has_password = false;
+    }
     let layouts = db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
@@ -176,7 +180,9 @@ pub fn prepare_and_validate_backup(
 
     let mut validated_ssh = Vec::with_capacity(bundle.ssh_hosts.len());
     for host in &bundle.ssh_hosts {
-        validated_ssh.push(validate_ssh_host(host)?);
+        let mut valid = validate_ssh_host(host)?;
+        valid.has_password = false;
+        validated_ssh.push(valid);
     }
     bundle.ssh_hosts = validated_ssh;
 
@@ -618,6 +624,7 @@ mod tests {
             notes: None,
             last_connected_at: Some(500),
             sort_order: 0,
+            has_password: false,
         })
         .unwrap();
 
@@ -743,6 +750,7 @@ mod tests {
             notes: None,
             last_connected_at: None,
             sort_order: 0,
+            has_password: false,
         });
         assert!(prepare_and_validate_backup(
             &serde_json::to_string(&bad_ssh).unwrap(),
@@ -826,6 +834,7 @@ mod tests {
             notes: None,
             last_connected_at: None,
             sort_order: 0,
+            has_password: false,
         };
         bundle.ssh_hosts.push(make_ssh("alice"));
         bundle.ssh_hosts.push(make_ssh("bob"));
@@ -890,6 +899,7 @@ mod tests {
             notes: None,
             last_connected_at: None,
             sort_order: 0,
+            has_password: false,
         });
         assert!(prepare_and_validate_backup(
             &serde_json::to_string(&rce_bundle).unwrap(),

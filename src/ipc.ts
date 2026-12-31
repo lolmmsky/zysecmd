@@ -232,6 +232,15 @@ export interface SshHost {
   notes: string | null;
   lastConnectedAt: number | null;
   sortOrder: number;
+  hasPassword?: boolean;
+}
+
+export interface SshKeyUploadResult {
+  status: 'saved' | 'exists';
+  path: string;
+  fileName: string;
+  suggestedName: string | null;
+  permissionWarning: string | null;
 }
 
 export interface SshConfigEntry {
@@ -252,6 +261,7 @@ export type SshConnectTarget =
 export interface SshOverview {
   saved: SshHost[];
   configHosts: SshConfigEntry[];
+  sshKeys: string[];
   sshAvailable: boolean;
   sshPath: string | null;
   configPath: string | null;
@@ -500,8 +510,27 @@ export async function sshListAll(): Promise<SshOverview> {
   return invoke<SshOverview>('ssh_list_all');
 }
 
-export async function sshHostUpsert(item: SshHost): Promise<SshHost> {
-  return invoke<SshHost>('ssh_host_upsert', { item });
+export async function sshListKeys(): Promise<string[]> {
+  return invoke<string[]>('ssh_list_keys');
+}
+
+export async function sshUploadKey(
+  fileName: string,
+  content: string,
+  overwrite = false,
+): Promise<SshKeyUploadResult> {
+  return invoke<SshKeyUploadResult>('ssh_upload_key', { fileName, content, overwrite });
+}
+
+export async function sshHostUpsert(
+  item: SshHost,
+  opts?: { password?: string | null; clearPassword?: boolean },
+): Promise<SshHost> {
+  return invoke<SshHost>('ssh_host_upsert', {
+    item,
+    password: opts?.password ?? null,
+    clearPassword: opts?.clearPassword ?? false,
+  });
 }
 
 export async function sshHostDelete(id: number): Promise<void> {

@@ -12,6 +12,28 @@ use std::path::{Path, PathBuf};
 
 const MAX_INCLUDE_DEPTH: usize = 4;
 const MAX_INCLUDE_FILES: usize = 64;
+const MAX_SSH_KEY_BYTES: usize = 128 * 1024;
+const MAX_SSH_KEY_FILES: usize = 64;
+const MAX_KEY_FILENAME_LEN: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyUploadResult {
+    pub status: String,
+    pub path: String,
+    pub file_name: String,
+    pub suggested_name: Option<String>,
+    pub permission_warning: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SshLaunchDetails {
+    pub profile: ShellProfile,
+    pub saved_id: Option<i64>,
+    pub target_host: Option<String>,
+    pub has_proxy_jump: bool,
+    pub has_password: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +68,7 @@ pub enum SshConnectTarget {
 pub struct SshOverview {
     pub saved: Vec<SshHost>,
     pub config_hosts: Vec<SshConfigEntry>,
+    pub ssh_keys: Vec<String>,
     pub ssh_available: bool,
     pub ssh_path: Option<String>,
     pub config_path: Option<String>,
@@ -1055,14 +1078,17 @@ fn validate_ssh_extra_args(args: &[String]) -> AppResult<()> {
     Ok(())
 }
 
-pub fn build_ssh_launch_profile(
+pub fn build_ssh_launch_details(
     target: &SshConnectTarget,
     store: &SshHostsStore,
     ssh_bin: &Path,
-) -> AppResult<(ShellProfile, Option<i64>)> {
+) -> AppResult<SshLaunchDetails> {
     let command = ssh_bin.to_string_lossy().into_owned();
     let mut args: Vec<String> = Vec::new();
     let mut saved_id: Option<i64> = None;
+    let mut target_host: Option<String> = None;
+    let mut has_proxy_jump = false;
+    let mut has_password = false;
     let display_name: String;
 
     match target {
@@ -1086,10 +1112,17 @@ pub fn build_ssh_launch_profile(
                 let safe_jump = validate_ssh_proxy_jump(jump, "跳板机")?;
                 args.push("-J".to_string());
                 args.push(safe_jump);
+                has_proxy_jump = true;
             }
             if let Some(ref extra) = record.extra_args {
-                args.extend(split_extra_args(extra)?);
+                let extra_tokens = split_extra_args(extra)?;
+                if extra_tokens.iter().any(|t| t == "-J" || t.starts_with("-J")) {
+                    has_proxy_jump = true;
+                }
+                args.extend(extra_tokens);
             }
+            target_host = Some(host.clone());
+            has_password = record.has_password;
             let destination = if let Some(ref user) = record.user {
                 let safe_user = validate_ssh_user(user, "用户名")?;
                 format!("{safe_user}@{host}")
@@ -1116,6 +1149,7 @@ pub fn build_ssh_launch_profile(
                 args.push("-p".to_string());
                 args.push(p.to_string());
             }
+            target_host = Some(safe_host.clone());
             let destination = if let Some(u) = user.as_deref().filter(|s| !s.trim().is_empty()) {
                 let safe_user = validate_ssh_user(u, "用户名")?;
                 format!("{safe_user}@{safe_host}")
@@ -1128,15 +1162,490 @@ pub fn build_ssh_launch_profile(
         }
     }
 
-    Ok((
-        ShellProfile {
+    Ok(SshLaunchDetails {
+        profile: ShellProfile {
             name: display_name,
             command,
             args,
             shell_integration: false,
         },
         saved_id,
-    ))
+        target_host,
+        has_proxy_jump,
+        has_password,
+    })
+}
+
+pub fn build_ssh_launch_profile(
+    target: &SshConnectTarget,
+    store: &SshHostsStore,
+    ssh_bin: &Path,
+) -> AppResult<(ShellProfile, Option<i64>)> {
+    let details = build_ssh_launch_details(target, store, ssh_bin)?;
+    Ok((details.profile, details.saved_id))
+}
+
+fn is_reserved_ssh_key_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".pub")
+        || matches!(
+            lower.as_str(),
+            "config"
+                | "known_hosts"
+                | "known_hosts.old"
+                | "authorized_keys"
+                | "authorized_keys2"
+                | "rc"
+                | "environment"
+        )
+    {
+        return true;
+    }
+    let stem = lower.split('.').next().unwrap_or(&lower);
+    matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+pub fn validate_ssh_key_filename(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("密钥文件名不能为空".to_string()));
+    }
+    if trimmed.len() > MAX_KEY_FILENAME_LEN {
+        return Err(AppError::InvalidInput(format!(
+            "密钥文件名过长（最多 {MAX_KEY_FILENAME_LEN} 字符）"
+        )));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AppError::InvalidInput("密钥文件名包含非法控制字符".to_string()));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(AppError::InvalidInput(
+            "密钥文件名不能包含路径分隔符或 '..'".to_string(),
+        ));
+    }
+    if trimmed.starts_with('.') || trimmed.starts_with('-') {
+        return Err(AppError::InvalidInput(
+            "密钥文件名不能以 '.' 或 '-' 开头".to_string(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(AppError::InvalidInput(
+            "密钥文件名仅支持字母、数字、'.'、'_' 和 '-'".to_string(),
+        ));
+    }
+    if is_reserved_ssh_key_filename(trimmed) {
+        return Err(AppError::InvalidInput(format!(
+            "不允许使用保留文件名或公钥后缀：{trimmed}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_and_normalize_private_key(content: &str) -> AppResult<String> {
+    if content.len() > MAX_SSH_KEY_BYTES {
+        return Err(AppError::InvalidInput(
+            "私钥文件过大（最大支持 128 KB）".to_string(),
+        ));
+    }
+    if content.bytes().any(|b| b == 0) {
+        return Err(AppError::InvalidInput("私钥内容包含非法二进制空字节".to_string()));
+    }
+
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("私钥内容不能为空".to_string()));
+    }
+
+    if trimmed.starts_with("ssh-rsa ")
+        || trimmed.starts_with("ssh-ed25519 ")
+        || trimmed.starts_with("ecdsa-sha2-")
+        || trimmed.starts_with("sk-ssh-")
+        || trimmed.starts_with("sk-ecdsa-")
+        || trimmed.contains("-----BEGIN PUBLIC KEY-----")
+        || trimmed.contains("-----BEGIN SSH2 PUBLIC KEY-----")
+    {
+        return Err(AppError::InvalidInput(
+            "检测到这是公钥文件，请上传私钥文件（例如 id_ed25519 或 *.pem）".to_string(),
+        ));
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut begin_idx: Option<usize> = None;
+    let mut begin_label = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("-----BEGIN ") {
+            if let Some(label) = rest.strip_suffix("-----") {
+                let valid_label = (label == "PRIVATE KEY" || label.ends_with(" PRIVATE KEY"))
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ' || c == '-');
+                if valid_label {
+                    begin_idx = Some(idx);
+                    begin_label = label.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(start) = begin_idx else {
+        return Err(AppError::InvalidInput(
+            "未识别到有效的 SSH 私钥头（需为 OpenSSH / PEM 格式，如 -----BEGIN OPENSSH PRIVATE KEY-----）"
+                .to_string(),
+        ));
+    };
+
+    let expected_end = format!("-----END {begin_label}-----");
+    let end_idx = lines[start + 1..]
+        .iter()
+        .position(|line| line.trim() == expected_end)
+        .map(|rel| start + 1 + rel);
+
+    let Some(end) = end_idx else {
+        return Err(AppError::InvalidInput(format!(
+            "私钥内容不完整，缺少结束标记：{expected_end}"
+        )));
+    };
+
+    let has_body = lines[start + 1..end]
+        .iter()
+        .any(|line| !line.trim().is_empty());
+    if !has_body {
+        return Err(AppError::InvalidInput("私钥正文内容为空".to_string()));
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    out.push_str(trimmed);
+    out.push('\n');
+    Ok(out)
+}
+
+fn suggest_non_conflicting_key_name(ssh_dir: &Path, clean_name: &str) -> String {
+    let (stem, ext) = match clean_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (clean_name, None),
+    };
+    for n in 2..=999 {
+        let candidate = match ext {
+            Some(e) => format!("{stem}_{n}.{e}"),
+            None => format!("{stem}_{n}"),
+        };
+        if fs::symlink_metadata(ssh_dir.join(&candidate)).is_err() {
+            return candidate;
+        }
+    }
+    format!("{stem}_{}", uuid::Uuid::new_v4().simple())
+}
+
+#[cfg(unix)]
+fn set_unix_dir_mode_700(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(unix)]
+fn write_key_file_atomic(dest: &Path, content: &str, overwrite: bool) -> AppResult<Option<String>> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("无效的私钥目标路径".to_string()))?;
+    let tmp_name = format!(".zysecmd-key-{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+    drop(file);
+
+    if !overwrite {
+        if let Err(err) = fs::hard_link(&tmp_path, dest) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AppError::Io(err));
+        }
+        let _ = fs::remove_file(&tmp_path);
+    } else if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn current_windows_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let whoami = sys_root.join("System32").join("whoami.exe");
+    let out = std::process::Command::new(whoami)
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let sid = text
+        .trim()
+        .rsplit(',')
+        .next()?
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    if sid.starts_with("S-1-") && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S') {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn harden_windows_key_permissions(path: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(sid) = current_windows_user_sid() else {
+        return Some("已保存密钥，但未能获取当前用户 SID，请手动检查文件权限".to_string());
+    };
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let icacls = sys_root.join("System32").join("icacls.exe");
+    let user_grant = format!("*{sid}:F");
+    let out = std::process::Command::new(icacls)
+        .arg(path)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            &user_grant,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Some(format!(
+                "已保存密钥，但收紧 NTFS 权限未完全成功（{msg}），若 OpenSSH 提示权限过宽请手动调整"
+            ))
+        }
+        Err(err) => Some(format!(
+            "已保存密钥，但执行 icacls 失败（{err}），若 OpenSSH 提示权限过宽请手动调整"
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn write_key_file_atomic(dest: &Path, content: &str, overwrite: bool) -> AppResult<Option<String>> {
+    use std::io::Write;
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("无效的私钥目标路径".to_string()))?;
+    let tmp_name = format!(".zysecmd-key-{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+    drop(file);
+
+    // Harden permissions before moving into place so the key is never exposed with open ACLs.
+    let warn = harden_windows_key_permissions(&tmp_path);
+
+    if overwrite && fs::symlink_metadata(dest).is_ok() {
+        let meta = fs::symlink_metadata(dest)?;
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AppError::InvalidInput(
+                "目标路径不是普通文件，拒绝覆盖".to_string(),
+            ));
+        }
+        fs::remove_file(dest)?;
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+    Ok(warn)
+}
+
+pub fn upload_ssh_key_to_dir(
+    ssh_dir: &Path,
+    file_name: &str,
+    content: &str,
+    overwrite: bool,
+) -> AppResult<SshKeyUploadResult> {
+    let clean_name = validate_ssh_key_filename(file_name)?;
+    let normalized = validate_and_normalize_private_key(content)?;
+
+    if !ssh_dir.exists() {
+        fs::create_dir_all(ssh_dir)?;
+        #[cfg(unix)]
+        let _ = set_unix_dir_mode_700(ssh_dir);
+    }
+
+    let safe_dir = resolve_safe_local_path_no_unc(ssh_dir, 8)
+        .ok_or_else(|| AppError::InvalidInput("~/.ssh 目录路径不安全或无法访问".to_string()))?;
+    if !safe_dir.is_dir() {
+        return Err(AppError::InvalidInput("~/.ssh 不是有效目录".to_string()));
+    }
+
+    let dest = safe_dir.join(&clean_name);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::InvalidInput(
+                "目标文件是符号链接，出于安全考虑拒绝覆盖".to_string(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "~/.ssh/{clean_name} 是目录，无法覆盖"
+            )));
+        }
+        if !overwrite {
+            let suggested = suggest_non_conflicting_key_name(&safe_dir, &clean_name);
+            return Ok(SshKeyUploadResult {
+                status: "exists".to_string(),
+                path: format!("~/.ssh/{clean_name}"),
+                file_name: clean_name,
+                suggested_name: Some(suggested),
+                permission_warning: None,
+            });
+        }
+    }
+
+    let permission_warning = write_key_file_atomic(&dest, &normalized, overwrite)?;
+    Ok(SshKeyUploadResult {
+        status: "saved".to_string(),
+        path: format!("~/.ssh/{clean_name}"),
+        file_name: clean_name,
+        suggested_name: None,
+        permission_warning,
+    })
+}
+
+pub fn upload_ssh_key(
+    file_name: &str,
+    content: &str,
+    overwrite: bool,
+) -> AppResult<SshKeyUploadResult> {
+    let ssh_dir = default_ssh_dir()
+        .ok_or_else(|| AppError::NotFound("无法定位当前用户的 ~/.ssh 目录".to_string()))?;
+    upload_ssh_key_to_dir(&ssh_dir, file_name, content, overwrite)
+}
+
+fn file_looks_like_private_key(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 256];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let trimmed = head.trim_start();
+    trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----")
+}
+
+pub fn list_ssh_keys_in_dir(ssh_dir: &Path) -> AppResult<Vec<String>> {
+    if !ssh_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let Some(safe_dir) = resolve_safe_local_path_no_unc(ssh_dir, 8) else {
+        return Ok(Vec::new());
+    };
+    let Ok(read_dir) = fs::read_dir(&safe_dir) else {
+        return Ok(Vec::new());
+    };
+
+    let mut keys = Vec::new();
+    for entry in read_dir.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || is_reserved_ssh_key_filename(name) {
+            continue;
+        }
+        let Some(safe_path) = resolve_safe_local_path_no_unc(&entry.path(), 8) else {
+            continue;
+        };
+        if !safe_path.is_file() {
+            continue;
+        }
+        if file_looks_like_private_key(&safe_path) {
+            keys.push(format!("~/.ssh/{name}"));
+            if keys.len() >= MAX_SSH_KEY_FILES {
+                break;
+            }
+        }
+    }
+
+    keys.sort();
+    Ok(keys)
+}
+
+pub fn list_ssh_keys() -> AppResult<Vec<String>> {
+    let Some(ssh_dir) = default_ssh_dir() else {
+        return Ok(Vec::new());
+    };
+    list_ssh_keys_in_dir(&ssh_dir)
 }
 
 pub fn load_ssh_overview(store: &SshHostsStore) -> AppResult<SshOverview> {
@@ -1151,11 +1660,16 @@ pub fn load_ssh_overview(store: &SshHostsStore) -> AppResult<SshOverview> {
         .as_deref()
         .map(load_ssh_config_from_dir)
         .unwrap_or_default();
+    let ssh_keys = ssh_dir
+        .as_deref()
+        .and_then(|d| list_ssh_keys_in_dir(d).ok())
+        .unwrap_or_default();
     let ssh_bin = resolve_ssh_binary();
 
     Ok(SshOverview {
         saved,
         config_hosts,
+        ssh_keys,
         ssh_available: ssh_bin.is_some(),
         ssh_path: ssh_bin.map(|p| p.to_string_lossy().into_owned()),
         config_path,
@@ -1391,6 +1905,7 @@ Host *
                 notes: None,
                 last_connected_at: None,
                 sort_order: 0,
+                has_password: false,
             })
             .unwrap();
 
@@ -1479,6 +1994,7 @@ Host *
                 notes: None,
                 last_connected_at: None,
                 sort_order: 0,
+                has_password: false,
             })
             .unwrap();
         let (saved_22_prof, _) = build_ssh_launch_profile(
@@ -1533,5 +2049,81 @@ Host *
         let glob_entries = load_ssh_config_from_dir(&ssh_dir);
         let aliases: Vec<&str> = glob_entries.iter().map(|e| e.alias.as_str()).collect();
         assert_eq!(aliases, vec!["box-a", "box-b"]);
+    }
+
+    #[test]
+    fn upload_and_list_ssh_keys_validates_normalizes_and_handles_conflicts() {
+        let root = TempDir::new("zysecmd-ssh-keys");
+        let ssh_dir = root.path.join(".ssh");
+        let sample_key = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjE=\r\n-----END OPENSSH PRIVATE KEY-----";
+
+        // Reject invalid filenames & public keys
+        for bad_name in [
+            "",
+            "../evil",
+            "a/b.pem",
+            r"a\b.pem",
+            ".hidden",
+            "-flag",
+            "config",
+            "known_hosts",
+            "authorized_keys",
+            "id_ed25519.pub",
+            "CON.pem",
+            "bad name.pem",
+        ] {
+            assert!(
+                upload_ssh_key_to_dir(&ssh_dir, bad_name, sample_key, false).is_err(),
+                "expected bad filename to be rejected: {bad_name:?}"
+            );
+        }
+
+        assert!(upload_ssh_key_to_dir(
+            &ssh_dir,
+            "pub_key",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock user@host",
+            false
+        )
+        .is_err());
+        assert!(upload_ssh_key_to_dir(&ssh_dir, "garbage", "not a key", false).is_err());
+        assert!(upload_ssh_key_to_dir(
+            &ssh_dir,
+            "unclosed",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc",
+            false
+        )
+        .is_err());
+
+        // First upload succeeds and normalizes CRLF -> LF + trailing newline.
+        let res = upload_ssh_key_to_dir(&ssh_dir, "prod.pem", sample_key, false).unwrap();
+        assert_eq!(res.status, "saved");
+        assert_eq!(res.path, "~/.ssh/prod.pem");
+        let disk = fs::read_to_string(ssh_dir.join("prod.pem")).unwrap();
+        assert!(!disk.contains('\r'));
+        assert!(disk.ends_with('\n'));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(ssh_dir.join("prod.pem")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Uploading same name without overwrite returns `exists` with suggested_name.
+        let conflict = upload_ssh_key_to_dir(&ssh_dir, "prod.pem", sample_key, false).unwrap();
+        assert_eq!(conflict.status, "exists");
+        assert_eq!(conflict.suggested_name.as_deref(), Some("prod_2.pem"));
+
+        // Overwrite replaces file cleanly.
+        let key2 = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n";
+        let overwritten = upload_ssh_key_to_dir(&ssh_dir, "prod.pem", key2, true).unwrap();
+        assert_eq!(overwritten.status, "saved");
+        assert!(fs::read_to_string(ssh_dir.join("prod.pem")).unwrap().contains("RSA PRIVATE KEY"));
+
+        // Non-key files in ~/.ssh/ are ignored by list_ssh_keys_in_dir.
+        fs::write(ssh_dir.join("config"), "Host foo\n").unwrap();
+        fs::write(ssh_dir.join("prod.pem.pub"), "ssh-ed25519 AAAA").unwrap();
+        fs::write(ssh_dir.join("notes.txt"), "hello").unwrap();
+        let listed = list_ssh_keys_in_dir(&ssh_dir).unwrap();
+        assert_eq!(listed, vec!["~/.ssh/prod.pem"]);
     }
 }

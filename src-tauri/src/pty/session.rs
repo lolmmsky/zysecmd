@@ -1,6 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::pty::osc::{OscEvent, OscScanner};
 use crate::shell::ShellKind;
+use crate::ssh_secrets::{zeroize_bytes, SshAutoPassword};
 use parking_lot::{Condvar, Mutex};
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use std::collections::VecDeque;
@@ -217,8 +218,37 @@ impl SessionTracker {
     }
 }
 
+struct WriteChunk {
+    bytes: Vec<u8>,
+    sensitive: bool,
+}
+
+impl WriteChunk {
+    fn plain(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            sensitive: false,
+        }
+    }
+
+    fn sensitive(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            sensitive: true,
+        }
+    }
+}
+
+impl Drop for WriteChunk {
+    fn drop(&mut self) {
+        if self.sensitive {
+            zeroize_bytes(&mut self.bytes);
+        }
+    }
+}
+
 struct WriteQueueInner {
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<WriteChunk>,
     queued_bytes: usize,
     closed: bool,
 }
@@ -264,17 +294,36 @@ impl WriteQueue {
         let pending = before_push();
         if !data.is_empty() {
             guard.queued_bytes = guard.queued_bytes.saturating_add(data.len());
-            guard.chunks.push_back(data.to_vec());
+            guard.chunks.push_back(WriteChunk::plain(data.to_vec()));
             self.not_empty.notify_one();
         }
         Ok(pending)
     }
 
-    fn pop(&self) -> Option<Vec<u8>> {
+    fn enqueue_sensitive(&self, chunk: WriteChunk, timeout: Duration) -> AppResult<()> {
+        let mut guard = self.inner.lock();
+        let deadline = Instant::now() + timeout;
+        while !guard.closed && guard.queued_bytes >= self.max_bytes && !guard.chunks.is_empty() {
+            if self.not_full.wait_until(&mut guard, deadline).timed_out() {
+                return Err(AppError::Pty("PTY 写入缓冲区已满".to_string()));
+            }
+        }
+        if guard.closed {
+            return Err(AppError::Pty("PTY session is closed".to_string()));
+        }
+        if !chunk.bytes.is_empty() {
+            guard.queued_bytes = guard.queued_bytes.saturating_add(chunk.bytes.len());
+            guard.chunks.push_back(chunk);
+            self.not_empty.notify_one();
+        }
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<WriteChunk> {
         let mut guard = self.inner.lock();
         loop {
             if let Some(chunk) = guard.chunks.pop_front() {
-                guard.queued_bytes = guard.queued_bytes.saturating_sub(chunk.len());
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(chunk.bytes.len());
                 self.not_full.notify_all();
                 return Some(chunk);
             }
@@ -302,6 +351,7 @@ pub struct PtySession {
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     tracker: Arc<Mutex<SessionTracker>>,
     stop_flag: Arc<AtomicBool>,
+    ssh_auto_password: Option<Arc<Mutex<SshAutoPassword>>>,
     on_event: EventSink,
 }
 
@@ -309,8 +359,20 @@ impl PtySession {
     pub fn start(
         meta: SessionMeta,
         master: Box<dyn MasterPty + Send>,
+        child: Box<dyn Child + Send + Sync>,
+        initial_cwd: Option<String>,
+        on_data: DataSink,
+        on_event: EventSink,
+    ) -> AppResult<Self> {
+        Self::start_with_ssh_password(meta, master, child, initial_cwd, None, on_data, on_event)
+    }
+
+    pub fn start_with_ssh_password(
+        meta: SessionMeta,
+        master: Box<dyn MasterPty + Send>,
         mut child: Box<dyn Child + Send + Sync>,
         initial_cwd: Option<String>,
+        ssh_auto_password: Option<SshAutoPassword>,
         on_data: DataSink,
         on_event: EventSink,
     ) -> AppResult<Self> {
@@ -336,6 +398,7 @@ impl PtySession {
         )));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let write_queue = Arc::new(WriteQueue::new(MAX_WRITE_QUEUE_BYTES));
+        let ssh_auto_password = ssh_auto_password.map(|ap| Arc::new(Mutex::new(ap)));
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(READER_CHANNEL_CAPACITY);
 
         let short_id = &meta.pane_id[..meta.pane_id.len().min(8)];
@@ -348,7 +411,7 @@ impl PtySession {
                     let Some(chunk) = writer_queue.pop() else {
                         break;
                     };
-                    if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
+                    if writer.write_all(&chunk.bytes).is_err() || writer.flush().is_err() {
                         break;
                     }
                 }
@@ -399,6 +462,7 @@ impl PtySession {
         let flusher_killer = Arc::clone(&killer);
         let flusher_stop = Arc::clone(&stop_flag);
         let flusher_queue = Arc::clone(&write_queue);
+        let flusher_auto_pw = ssh_auto_password.clone();
         let flusher_on_event = Arc::clone(&on_event);
         let flusher_spawn = std::thread::Builder::new()
             .name(format!("zysecmd-pty-f-{short_id}"))
@@ -411,6 +475,7 @@ impl PtySession {
                     flusher_killer,
                     flusher_stop,
                     flusher_queue,
+                    flusher_auto_pw,
                     on_data,
                     flusher_on_event,
                 );
@@ -431,11 +496,15 @@ impl PtySession {
             killer,
             tracker,
             stop_flag,
+            ssh_auto_password,
             on_event,
         })
     }
 
     pub fn write(&self, data: &[u8]) -> AppResult<()> {
+        if let Some(ref ap) = self.ssh_auto_password {
+            ap.lock().on_user_input(data);
+        }
         let mut meta_out: Option<(Option<String>, bool)> = None;
         let pending = self
             .write_queue
@@ -469,6 +538,9 @@ impl PtySession {
 
     pub fn kill(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        if let Some(ref ap) = self.ssh_auto_password {
+            ap.lock().disarm();
+        }
         self.write_queue.close();
         {
             let mut tracker = self.tracker.lock();
@@ -504,6 +576,7 @@ fn run_flusher_loop(
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     stop_flag: Arc<AtomicBool>,
     write_queue: Arc<WriteQueue>,
+    ssh_auto_password: Option<Arc<Mutex<SshAutoPassword>>>,
     on_data: DataSink,
     on_event: EventSink,
 ) {
@@ -527,11 +600,39 @@ fn run_flusher_loop(
                 if chunk.is_empty() {
                     continue;
                 }
+                let matched_secret = ssh_auto_password
+                    .as_ref()
+                    .and_then(|ap| ap.lock().feed_output(&chunk));
                 let osc_events = scanner.feed(&chunk);
                 if batch_started.is_none() {
                     batch_started = Some(Instant::now());
                 }
                 batch.extend_from_slice(&chunk);
+
+                if let Some(secret) = matched_secret {
+                    if !batch.is_empty() && !flush_batch(&mut batch, &mut batch_started, &on_data) {
+                        channel_closed = true;
+                        break;
+                    }
+                    let q = Arc::clone(&write_queue);
+                    let stop = Arc::clone(&stop_flag);
+                    let _ = std::thread::Builder::new()
+                        .name("zysecmd-ssh-pw".to_string())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_millis(60));
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let mut payload = Vec::with_capacity(secret.as_bytes().len() + 1);
+                            payload.extend_from_slice(secret.as_bytes());
+                            payload.push(b'\r');
+                            drop(secret);
+                            let _ = q.enqueue_sensitive(
+                                WriteChunk::sensitive(payload),
+                                WRITE_BACKPRESSURE_TIMEOUT,
+                            );
+                        });
+                }
 
                 if !osc_events.is_empty() {
                     let pending: Vec<(Option<String>, bool, ShellLifecycleEvent)> = {
@@ -598,6 +699,10 @@ fn run_flusher_loop(
 
     if !channel_closed && !batch.is_empty() {
         let _ = on_data(std::mem::take(&mut batch));
+    }
+
+    if let Some(ref ap) = ssh_auto_password {
+        ap.lock().disarm();
     }
 
     if channel_closed || stop_flag.load(Ordering::Acquire) {
@@ -908,10 +1013,10 @@ mod tests {
             q_sender.enqueue_with(b"ef", Duration::from_secs(5), || None)
         });
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(q.pop().as_deref(), Some(b"ab".as_slice()));
+        assert_eq!(q.pop().as_ref().map(|c| c.bytes.as_slice()), Some(b"ab".as_slice()));
         handle.join().unwrap().unwrap();
-        assert_eq!(q.pop().as_deref(), Some(b"cd".as_slice()));
-        assert_eq!(q.pop().as_deref(), Some(b"ef".as_slice()));
+        assert_eq!(q.pop().as_ref().map(|c| c.bytes.as_slice()), Some(b"cd".as_slice()));
+        assert_eq!(q.pop().as_ref().map(|c| c.bytes.as_slice()), Some(b"ef".as_slice()));
 
         // Fill queue and close -> blocked writer must fail promptly.
         q.enqueue_with(b"1234", Duration::from_secs(1), || None).unwrap();

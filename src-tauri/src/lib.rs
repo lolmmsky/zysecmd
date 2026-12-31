@@ -10,6 +10,7 @@ pub mod ipc;
 pub mod pty;
 pub mod shell;
 pub mod ssh;
+pub mod ssh_secrets;
 pub mod store;
 
 use crate::config::{validate_config, ConfigManager};
@@ -467,6 +468,8 @@ pub fn run() {
             ipc::git_info,
             ipc::clink_status,
             ipc::ssh_list_all,
+            ipc::ssh_list_keys,
+            ipc::ssh_upload_key,
             ipc::ssh_host_upsert,
             ipc::ssh_host_delete,
             ipc::pty_spawn_ssh,

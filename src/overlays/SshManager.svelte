@@ -5,6 +5,7 @@
     sshHostDelete,
     sshHostUpsert,
     sshListAll,
+    sshUploadKey,
     type SshConfigEntry,
     type SshConnectTarget,
     type SshHost,
@@ -24,6 +25,7 @@
   let overview = $state<SshOverview>({
     saved: [],
     configHosts: [],
+    sshKeys: [],
     sshAvailable: true,
     sshPath: null,
     configPath: null,
@@ -50,9 +52,26 @@
   let formExtraArgs = $state('');
   let formNotes = $state('');
   let formSortOrder = $state<number | null>(0);
+  let formPassword = $state('');
+  let formHasPassword = $state(false);
+  let formClearPassword = $state(false);
+  let showPassword = $state(false);
+
+  let uploadingKey = $state(false);
+  let showExistingKeys = $state(false);
+  let showPasteKey = $state(false);
+  let pasteKeyFileName = $state('');
+  let pasteKeyContent = $state('');
+  let keyNotice = $state<{ tone: 'ok' | 'warn'; text: string } | null>(null);
+  let pendingKeyConflict = $state<{
+    fileName: string;
+    suggestedName: string;
+    content: string;
+  } | null>(null);
 
   let searchInputEl = $state<HTMLInputElement | undefined>();
   let formNameInputEl = $state<HTMLInputElement | undefined>();
+  let keyFileInputEl = $state<HTMLInputElement | undefined>();
   let destroyed = false;
   let unlistenChanged: (() => void) | null = null;
   let loadSeq = 0;
@@ -172,11 +191,126 @@
       confirmDeleteId = null;
       return true;
     }
+    if (pendingKeyConflict !== null) {
+      pendingKeyConflict = null;
+      return true;
+    }
+    if (showPasteKey) {
+      showPasteKey = false;
+      pasteKeyContent = '';
+      return true;
+    }
     if (mode === 'edit') {
       void backToList();
       return true;
     }
     return false;
+  }
+
+  function resetSensitiveFormState() {
+    formPassword = '';
+    formClearPassword = false;
+    showPassword = false;
+    showExistingKeys = false;
+    showPasteKey = false;
+    pasteKeyFileName = '';
+    pasteKeyContent = '';
+    keyNotice = null;
+    pendingKeyConflict = null;
+    uploadingKey = false;
+  }
+
+  function addKeyToOverview(keyPath: string) {
+    if (!overview.sshKeys.includes(keyPath)) {
+      overview = {
+        ...overview,
+        sshKeys: [...overview.sshKeys, keyPath].sort((a, b) => a.localeCompare(b)),
+      };
+    }
+  }
+
+  function sanitizeDefaultKeyName(raw: string): string {
+    const base = raw.trim().replace(/^.*[\\/]/, '');
+    const cleaned = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^[.-]+/, '');
+    return cleaned || 'uploaded_key.pem';
+  }
+
+  async function submitKeyUpload(fileName: string, content: string, overwrite: boolean) {
+    if (uploadingKey) return;
+    formError = null;
+    keyNotice = null;
+    uploadingKey = true;
+    try {
+      const res = await sshUploadKey(fileName, content, overwrite);
+      if (destroyed) return;
+      if (res.status === 'exists') {
+        pendingKeyConflict = {
+          fileName: res.fileName,
+          suggestedName: res.suggestedName ?? `${res.fileName}_2`,
+          content,
+        };
+        return;
+      }
+      pendingKeyConflict = null;
+      showPasteKey = false;
+      pasteKeyFileName = '';
+      pasteKeyContent = '';
+      formIdentityFile = res.path;
+      addKeyToOverview(res.path);
+      if (res.permissionWarning) {
+        keyNotice = {
+          tone: 'warn',
+          text: `已保存到 ${res.path}（${res.permissionWarning}）`,
+        };
+      } else {
+        keyNotice = {
+          tone: 'ok',
+          text: `已保存到 ${res.path}（权限已自动加固），并填入私钥路径`,
+        };
+      }
+    } catch (err) {
+      if (!destroyed) {
+        formError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (!destroyed) uploadingKey = false;
+    }
+  }
+
+  async function handleKeyFileSelected(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    formError = null;
+    keyNotice = null;
+    if (file.size > 128 * 1024) {
+      formError = '私钥文件过大（最大支持 128 KB）';
+      return;
+    }
+    try {
+      const content = await file.text();
+      if (destroyed) return;
+      const name = sanitizeDefaultKeyName(file.name);
+      await submitKeyUpload(name, content, false);
+    } catch (err) {
+      if (!destroyed) {
+        formError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  async function handleSavePastedKey() {
+    const name = pasteKeyFileName.trim();
+    if (!name) {
+      formError = '请填写保存到 ~/.ssh/ 的密钥文件名（例如 prod.pem）';
+      return;
+    }
+    if (!pasteKeyContent.trim()) {
+      formError = '请粘贴私钥内容';
+      return;
+    }
+    await submitKeyUpload(name, pasteKeyContent, false);
   }
 
   function formatEndpoint(user: string | null, host: string | null, port: number | null): string {
@@ -214,6 +348,7 @@
     mode = 'list';
     formError = null;
     confirmDeleteId = null;
+    resetSensitiveFormState();
     await tick();
     if (!destroyed) {
       searchInputEl?.focus();
@@ -233,6 +368,8 @@
     formExtraArgs = '';
     formNotes = '';
     formSortOrder = 0;
+    formHasPassword = false;
+    resetSensitiveFormState();
     formError = null;
     confirmDeleteId = null;
     mode = 'edit';
@@ -253,6 +390,8 @@
     formExtraArgs = item.extraArgs ?? '';
     formNotes = item.notes ?? '';
     formSortOrder = item.sortOrder;
+    formHasPassword = Boolean(item.hasPassword);
+    resetSensitiveFormState();
     formError = null;
     confirmDeleteId = null;
     mode = 'edit';
@@ -273,6 +412,8 @@
     formExtraArgs = '';
     formNotes = `从 ${entry.sourceFile} 导入`;
     formSortOrder = 0;
+    formHasPassword = false;
+    resetSensitiveFormState();
     formError = null;
     confirmDeleteId = null;
     mode = 'edit';
@@ -305,21 +446,28 @@
 
     saving = true;
     try {
-      const saved = await sshHostUpsert({
-        id: formId,
-        name,
-        host,
-        port,
-        user: formUser.trim() || null,
-        identityFile: formIdentityFile.trim() || null,
-        proxyJump: formProxyJump.trim() || null,
-        extraArgs: formExtraArgs.trim() || null,
-        groupName: formGroupName.trim() || null,
-        tags: formTags.trim() || null,
-        notes: formNotes.trim() || null,
-        lastConnectedAt: null,
-        sortOrder,
-      });
+      const saved = await sshHostUpsert(
+        {
+          id: formId,
+          name,
+          host,
+          port,
+          user: formUser.trim() || null,
+          identityFile: formIdentityFile.trim() || null,
+          proxyJump: formProxyJump.trim() || null,
+          extraArgs: formExtraArgs.trim() || null,
+          groupName: formGroupName.trim() || null,
+          tags: formTags.trim() || null,
+          notes: formNotes.trim() || null,
+          lastConnectedAt: null,
+          sortOrder,
+          hasPassword: formHasPassword,
+        },
+        {
+          password: !formClearPassword && formPassword.length > 0 ? formPassword : null,
+          clearPassword: formClearPassword,
+        },
+      );
       if (!destroyed) {
         savedVersion += 1;
         const idx = overview.saved.findIndex((h) => h.id === saved.id);
@@ -408,6 +556,7 @@
 
   onDestroy(() => {
     destroyed = true;
+    resetSensitiveFormState();
     unlistenChanged?.();
     unlistenChanged = null;
   });
@@ -535,6 +684,12 @@
                   {#if host.groupName}
                     <span class="meta-chip group-badge">{host.groupName}</span>
                   {/if}
+                  {#if host.identityFile}
+                    <span class="meta-chip key-badge" title={host.identityFile}>密钥</span>
+                  {/if}
+                  {#if host.hasPassword}
+                    <span class="meta-chip pw-badge" title="已加密保存密码（系统凭据管理器）">密码</span>
+                  {/if}
                   {#if host.proxyJump}
                     <span class="meta-chip jump-badge">跳板: {host.proxyJump}</span>
                   {/if}
@@ -623,7 +778,7 @@
 
       <div class="overlay-footer">
         <span>支持 ~/.ssh/config 自动识别（含 Include）</span>
-        <span>不会导出或存储私钥内容</span>
+        <span>私钥存于 ~/.ssh/ · 密码加密存于系统凭据管理器 · 备份不导出密码与私钥</span>
         <span>Esc 关闭</span>
       </div>
     {:else}
@@ -704,9 +859,102 @@
           </label>
         </div>
 
-        <div class="field-grid-2">
-          <label class="field-group">
-            <span class="field-label">私钥路径 (IdentityFile)</span>
+        <div class="auth-panel">
+          <div class="field-group">
+            <div class="field-label-row">
+              <span class="field-label">登录密码（可选，加密存于系统凭据管理器）</span>
+              <div class="inline-actions">
+                {#if formHasPassword && !formClearPassword}
+                  <span class="meta-chip pw-badge">已保存密码</span>
+                  <button
+                    type="button"
+                    class="mini-btn danger"
+                    onclick={() => {
+                      formClearPassword = true;
+                      formPassword = '';
+                    }}
+                  >
+                    清除密码
+                  </button>
+                {:else if formClearPassword}
+                  <span class="meta-chip jump-badge">保存后将清除</span>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onclick={() => (formClearPassword = false)}
+                  >
+                    撤销
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <div class="input-with-actions">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                class="field-input mono flex-1"
+                bind:value={formPassword}
+                disabled={formClearPassword}
+                placeholder={formHasPassword && !formClearPassword
+                  ? '留空保持原密码，输入新密码覆盖'
+                  : '可选，连接时自动填充（不写入数据库与备份）'}
+                autocomplete="new-password"
+                spellcheck="false"
+                onkeydown={handleFormKeyDown}
+              />
+              <button
+                type="button"
+                class="row-btn"
+                disabled={formClearPassword}
+                onclick={() => (showPassword = !showPassword)}
+              >
+                {showPassword ? '隐藏' : '显示'}
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <span class="field-label">私钥路径 (IdentityFile，上传/粘贴后保存到 ~/.ssh/)</span>
+              <div class="inline-actions">
+                <input
+                  type="file"
+                  class="hidden-file-input"
+                  bind:this={keyFileInputEl}
+                  onchange={(e) => void handleKeyFileSelected(e)}
+                />
+                <button
+                  type="button"
+                  class="mini-btn primary"
+                  disabled={uploadingKey}
+                  onclick={() => keyFileInputEl?.click()}
+                >
+                  {uploadingKey ? '上传中...' : '上传密钥'}
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={uploadingKey}
+                  onclick={() => {
+                    showPasteKey = !showPasteKey;
+                    if (showPasteKey && !pasteKeyFileName) {
+                      const base = sanitizeDefaultKeyName(formName || formHost || 'id_custom');
+                      pasteKeyFileName = base.includes('.') ? base : `${base}.pem`;
+                    }
+                  }}
+                >
+                  {showPasteKey ? '收起粘贴' : '粘贴密钥'}
+                </button>
+                {#if overview.sshKeys.length > 0}
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onclick={() => (showExistingKeys = !showExistingKeys)}
+                  >
+                    已有密钥 ({overview.sshKeys.length})
+                  </button>
+                {/if}
+              </div>
+            </div>
             <input
               type="text"
               class="field-input mono"
@@ -714,7 +962,106 @@
               placeholder="~/.ssh/id_ed25519"
               onkeydown={handleFormKeyDown}
             />
-          </label>
+
+            {#if showExistingKeys && overview.sshKeys.length > 0}
+              <div class="key-chip-list">
+                {#each overview.sshKeys as keyPath (keyPath)}
+                  <button
+                    type="button"
+                    class={['group-chip', formIdentityFile.trim() === keyPath && 'active']}
+                    onclick={() => {
+                      formIdentityFile = keyPath;
+                      showExistingKeys = false;
+                      keyNotice = { tone: 'ok', text: `已选择 ${keyPath}` };
+                    }}
+                  >
+                    {keyPath}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            {#if showPasteKey}
+              <div class="paste-key-box">
+                <div class="paste-key-top">
+                  <input
+                    type="text"
+                    class="field-input mono flex-1"
+                    bind:value={pasteKeyFileName}
+                    placeholder="保存到 ~/.ssh/ 的文件名，如 prod_key.pem"
+                    onkeydown={handleFormKeyDown}
+                  />
+                  <button
+                    type="button"
+                    class="row-btn primary"
+                    disabled={uploadingKey}
+                    onclick={() => void handleSavePastedKey()}
+                  >
+                    {uploadingKey ? '保存中...' : '保存到 ~/.ssh/'}
+                  </button>
+                </div>
+                <textarea
+                  class="field-input mono paste-textarea"
+                  rows="4"
+                  bind:value={pasteKeyContent}
+                  placeholder="粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 或 PEM 私钥内容..."
+                  spellcheck="false"
+                ></textarea>
+              </div>
+            {/if}
+
+            {#if pendingKeyConflict}
+              <div class="key-conflict-bar" role="alert">
+                <span>~/.ssh/{pendingKeyConflict.fileName} 已存在：</span>
+                <div class="inline-actions">
+                  <button
+                    type="button"
+                    class="mini-btn danger"
+                    disabled={uploadingKey}
+                    onclick={() =>
+                      pendingKeyConflict &&
+                      void submitKeyUpload(
+                        pendingKeyConflict.fileName,
+                        pendingKeyConflict.content,
+                        true,
+                      )}
+                  >
+                    覆盖原文件
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn primary"
+                    disabled={uploadingKey}
+                    onclick={() =>
+                      pendingKeyConflict &&
+                      void submitKeyUpload(
+                        pendingKeyConflict.suggestedName,
+                        pendingKeyConflict.content,
+                        false,
+                      )}
+                  >
+                    另存为 {pendingKeyConflict.suggestedName}
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onclick={() => (pendingKeyConflict = null)}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            {#if keyNotice}
+              <div class={['key-notice', keyNotice.tone === 'warn' ? 'warn' : 'ok']}>
+                {keyNotice.text}
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        <div class="field-grid-2">
           <label class="field-group">
             <span class="field-label">跳板机 (ProxyJump)</span>
             <input
@@ -725,9 +1072,6 @@
               onkeydown={handleFormKeyDown}
             />
           </label>
-        </div>
-
-        <div class="field-grid-2">
           <label class="field-group">
             <span class="field-label">附加参数</span>
             <input
@@ -738,6 +1082,9 @@
               onkeydown={handleFormKeyDown}
             />
           </label>
+        </div>
+
+        <div class="field-grid-notes">
           <label class="field-group">
             <span class="field-label">标签</span>
             <input
@@ -747,19 +1094,6 @@
               placeholder="逗号分隔，如 web, docker"
               onkeydown={handleFormKeyDown}
             />
-          </label>
-        </div>
-
-        <div class="field-grid-notes">
-          <label class="field-group">
-            <span class="field-label">备注</span>
-            <textarea
-              class="field-input"
-              rows="2"
-              bind:value={formNotes}
-              placeholder="可选，记录用途或注意事项（请勿填密码）"
-              onkeydown={handleFormKeyDown}
-            ></textarea>
           </label>
           <label class="field-group">
             <span class="field-label">排序权重</span>
@@ -771,6 +1105,17 @@
             />
           </label>
         </div>
+
+        <label class="field-group">
+          <span class="field-label">备注</span>
+          <textarea
+            class="field-input"
+            rows="2"
+            bind:value={formNotes}
+            placeholder="可选，记录用途或注意事项"
+            onkeydown={handleFormKeyDown}
+          ></textarea>
+        </label>
 
         <div class="form-footer">
           <button type="button" class="row-btn" onclick={() => void backToList()}>取消</button>
@@ -797,8 +1142,8 @@
   }
 
   .overlay-card {
-    width: min(740px, calc(100vw - 32px));
-    max-height: min(80vh, 620px);
+    width: min(760px, calc(100vw - 32px));
+    max-height: min(88vh, 720px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1011,6 +1356,148 @@
   .jump-badge {
     color: #fde68a;
     border-color: rgba(250, 204, 21, 0.35);
+  }
+
+  .pw-badge {
+    color: #6ee7b7;
+    border-color: rgba(16, 185, 129, 0.4);
+  }
+
+  .key-badge {
+    color: #93c5fd;
+    border-color: rgba(96, 165, 250, 0.4);
+  }
+
+  .auth-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background-color: var(--bg-chrome);
+  }
+
+  .field-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .inline-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .input-with-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .flex-1 {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .hidden-file-input {
+    display: none;
+  }
+
+  .mini-btn {
+    padding: 2px 7px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background-color: var(--bg-elevated);
+    color: var(--fg);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .mini-btn:hover:not(:disabled) {
+    border-color: var(--fg-muted);
+  }
+
+  .mini-btn.primary {
+    border-color: rgba(45, 212, 191, 0.5);
+    background-color: rgba(45, 212, 191, 0.14);
+    color: var(--accent);
+  }
+
+  .mini-btn.danger {
+    border-color: rgba(239, 68, 68, 0.55);
+    background-color: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+  }
+
+  .mini-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .key-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding-top: 4px;
+  }
+
+  .paste-key-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    background-color: var(--bg);
+  }
+
+  .paste-key-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .paste-textarea {
+    resize: vertical;
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .key-conflict-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 9px;
+    border: 1px solid rgba(250, 204, 21, 0.4);
+    border-radius: 5px;
+    background-color: rgba(120, 53, 15, 0.25);
+    color: #fde68a;
+    font-size: 11.5px;
+  }
+
+  .key-notice {
+    padding: 5px 8px;
+    border-radius: 5px;
+    font-size: 11.5px;
+  }
+
+  .key-notice.ok {
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    background-color: rgba(6, 78, 59, 0.25);
+    color: #6ee7b7;
+  }
+
+  .key-notice.warn {
+    border: 1px solid rgba(250, 204, 21, 0.4);
+    background-color: rgba(120, 53, 15, 0.25);
+    color: #fde68a;
   }
 
   .row-actions {

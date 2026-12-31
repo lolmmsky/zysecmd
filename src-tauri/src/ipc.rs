@@ -774,12 +774,59 @@ pub async fn ssh_list_all(state: State<'_, AppState>) -> AppResult<crate::ssh::S
 }
 
 #[tauri::command]
+pub async fn ssh_list_keys() -> AppResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(crate::ssh::list_ssh_keys)
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to list ssh keys: {e}"))))?
+}
+
+#[tauri::command]
+pub async fn ssh_upload_key(
+    file_name: String,
+    content: String,
+    overwrite: bool,
+) -> AppResult<crate::ssh::SshKeyUploadResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::ssh::upload_ssh_key(&file_name, &content, overwrite)
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("failed to upload ssh key: {e}"))))?
+}
+
+#[tauri::command]
 pub fn ssh_host_upsert(
     app: AppHandle,
     state: State<'_, AppState>,
     item: SshHost,
+    password: Option<String>,
+    clear_password: Option<bool>,
 ) -> AppResult<SshHost> {
-    let saved = state.ssh_hosts_store.upsert(item)?;
+    let clear = clear_password.unwrap_or(false);
+    let new_secret = match password.as_deref() {
+        Some(raw) if !raw.is_empty() && !clear => Some(crate::ssh_secrets::validate_ssh_password(raw)?),
+        _ => None,
+    };
+    let is_new = item.id.is_none();
+    let mut saved = state.ssh_hosts_store.upsert(item)?;
+    let host_id = saved
+        .id
+        .ok_or_else(|| AppError::Db("missing ssh host id after upsert".to_string()))?;
+
+    if clear {
+        crate::ssh_secrets::delete_password(host_id)?;
+        state.ssh_hosts_store.set_has_password(host_id, false)?;
+        saved.has_password = false;
+    } else if let Some(secret) = new_secret {
+        if let Err(err) = crate::ssh_secrets::set_password(host_id, &secret) {
+            if is_new {
+                let _ = state.ssh_hosts_store.delete(host_id);
+            }
+            return Err(err);
+        }
+        state.ssh_hosts_store.set_has_password(host_id, true)?;
+        saved.has_password = true;
+    }
+
     emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
     Ok(saved)
 }
@@ -787,6 +834,9 @@ pub fn ssh_host_upsert(
 #[tauri::command]
 pub fn ssh_host_delete(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
     state.ssh_hosts_store.delete(id)?;
+    if let Err(err) = crate::ssh_secrets::delete_password(id) {
+        tracing::warn!("failed to delete saved password for ssh host {id}: {err}");
+    }
     emit_ssh_hosts_changed(&app, &state.ssh_hosts_store);
     Ok(())
 }
@@ -805,8 +855,35 @@ pub fn pty_spawn_ssh(
 ) -> AppResult<SpawnResult> {
     let ssh_bin = crate::ssh::resolve_ssh_binary()
         .ok_or_else(|| AppError::NotFound("未检测到 OpenSSH (ssh) 客户端".to_string()))?;
-    let (profile, saved_id) =
-        crate::ssh::build_ssh_launch_profile(&target, &state.ssh_hosts_store, &ssh_bin)?;
+    let details =
+        crate::ssh::build_ssh_launch_details(&target, &state.ssh_hosts_store, &ssh_bin)?;
+
+    let mut password_warning: Option<String> = None;
+    let ssh_auto_password = if details.has_password {
+        if let Some(id) = details.saved_id {
+            match crate::ssh_secrets::get_password(id) {
+                Ok(Some(secret)) => Some(crate::ssh_secrets::SshAutoPassword::new(
+                    secret,
+                    details.target_host.clone().unwrap_or_default(),
+                    details.has_proxy_jump,
+                )),
+                Ok(None) => {
+                    password_warning = Some(
+                        "未在系统凭据管理器中找到已保存密码，请手动输入或重新编辑保存".to_string(),
+                    );
+                    None
+                }
+                Err(err) => {
+                    password_warning = Some(format!("读取已保存密码失败，请手动输入：{err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let data_sink: DataSink =
         Arc::new(move |chunk: Vec<u8>| on_data.send(InvokeResponseBody::Raw(chunk)).is_ok());
@@ -825,18 +902,25 @@ pub fn pty_spawn_ssh(
         }
     });
 
-    let result = state.pty_manager.spawn(
+    let mut result = state.pty_manager.spawn_with_ssh_password(
         window.label().to_string(),
-        &profile,
+        &details.profile,
         None,
         cols,
         rows,
         pane_id,
+        ssh_auto_password,
         data_sink,
         event_sink,
     )?;
+    if let Some(pw_warn) = password_warning {
+        result.warning = Some(match result.warning {
+            Some(existing) => format!("{existing}；{pw_warn}"),
+            None => pw_warn,
+        });
+    }
 
-    if let Some(id) = saved_id {
+    if let Some(id) = details.saved_id {
         if let Err(err) = state.ssh_hosts_store.touch_connected(id, now_unix_ms()) {
             tracing::warn!("failed to update last_connected_at for ssh host {id}: {err}");
         } else {
@@ -892,6 +976,18 @@ pub async fn backup_import(
             }
         }
 
+        let replaced_pw_host_ids: Vec<i64> = if mode == crate::backup::BackupImportMode::Replace {
+            ssh_hosts_store
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| h.has_password)
+                .filter_map(|h| h.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut pending_filter = None;
         let mut report = match crate::backup::apply_db_import_with_hooks(
             &db,
@@ -918,6 +1014,12 @@ pub async fn backup_import(
                 return Err(err);
             }
         };
+
+        for old_id in replaced_pw_host_ids {
+            if let Err(err) = crate::ssh_secrets::delete_password(old_id) {
+                tracing::warn!("failed to clear replaced ssh password for host {old_id}: {err}");
+            }
+        }
 
         if let Some(filter) = pending_filter {
             config_manager.commit_memory_only(next_cfg, filter, |saved, f| {

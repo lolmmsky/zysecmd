@@ -4,6 +4,7 @@ use crate::pty::session::{
     ShellLifecycleEvent,
 };
 use crate::shell::{build_launch_spec, IntegrationScripts, ShellProfile};
+use crate::ssh_secrets::SshAutoPassword;
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Serialize;
@@ -84,6 +85,32 @@ impl PtyManager {
         on_data: DataSink,
         on_event: EventSink,
     ) -> AppResult<SpawnResult> {
+        self.spawn_with_ssh_password(
+            window_label,
+            profile,
+            cwd,
+            cols,
+            rows,
+            requested_pane_id,
+            None,
+            on_data,
+            on_event,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_ssh_password(
+        &self,
+        window_label: String,
+        profile: &ShellProfile,
+        cwd: Option<String>,
+        cols: u16,
+        rows: u16,
+        requested_pane_id: Option<String>,
+        ssh_auto_password: Option<SshAutoPassword>,
+        on_data: DataSink,
+        on_event: EventSink,
+    ) -> AppResult<SpawnResult> {
         let pane_id = match requested_pane_id {
             Some(raw) => {
                 let valid = validate_pane_id(&raw)?;
@@ -142,11 +169,12 @@ impl PtyManager {
         });
 
         let initial_cwd = Some(resolved_cwd.to_string_lossy().into_owned());
-        let session = Arc::new(PtySession::start(
+        let session = Arc::new(PtySession::start_with_ssh_password(
             meta,
             pair.master,
             child,
             initial_cwd,
+            ssh_auto_password,
             on_data,
             event_wrapper,
         )?);

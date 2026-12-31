@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS ssh_hosts (
   tags              TEXT,
   notes             TEXT,
   last_connected_at INTEGER,
-  sort_order        INTEGER NOT NULL DEFAULT 0
+  sort_order        INTEGER NOT NULL DEFAULT 0,
+  has_password      INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -118,7 +119,43 @@ pub fn immediate_transaction(conn: &mut Connection) -> AppResult<Transaction<'_>
 
 fn migrate(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(SCHEMA_SQL)
-        .map_err(|e| AppError::Db(e.to_string()))
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    ensure_column(
+        conn,
+        "ssh_hosts",
+        "has_password",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> AppResult<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let mut exists = false;
+    for col in cols {
+        if col.map_err(|e| AppError::Db(e.to_string()))? == column {
+            exists = true;
+            break;
+        }
+    }
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    }
+    Ok(())
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -247,5 +284,42 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn migrate_adds_has_password_column_to_legacy_ssh_hosts_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ssh_hosts (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                user TEXT,
+                identity_file TEXT,
+                proxy_jump TEXT,
+                extra_args TEXT,
+                group_name TEXT,
+                tags TEXT,
+                notes TEXT,
+                last_connected_at INTEGER,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO ssh_hosts (name, host, port) VALUES ('Legacy', '10.0.0.1', 22);",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        // Running migrate twice must be idempotent.
+        migrate(&conn).unwrap();
+
+        let has_pw: i64 = conn
+            .query_row(
+                "SELECT has_password FROM ssh_hosts WHERE name = 'Legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_pw, 0);
     }
 }

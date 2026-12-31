@@ -34,6 +34,8 @@ pub struct SshHost {
     pub last_connected_at: Option<i64>,
     #[serde(default)]
     pub sort_order: i64,
+    #[serde(default)]
+    pub has_password: bool,
 }
 
 #[derive(Clone)]
@@ -312,12 +314,14 @@ pub fn validate_ssh_host(item: &SshHost) -> AppResult<SshHost> {
         notes,
         last_connected_at: item.last_connected_at,
         sort_order: item.sort_order,
+        has_password: item.has_password,
     })
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SshHost> {
     let port_raw: i64 = row.get(3)?;
     let port = u16::try_from(port_raw).unwrap_or(22).max(1);
+    let has_pw_raw: i64 = row.get(13)?;
     Ok(SshHost {
         id: Some(row.get(0)?),
         name: row.get(1)?,
@@ -332,6 +336,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SshHost> {
         notes: row.get(10)?,
         last_connected_at: row.get(11)?,
         sort_order: row.get(12)?,
+        has_password: has_pw_raw != 0,
     })
 }
 
@@ -345,7 +350,7 @@ impl SshHostsStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, host, port, user, identity_file, proxy_jump, extra_args,
-                            group_name, tags, notes, last_connected_at, sort_order
+                            group_name, tags, notes, last_connected_at, sort_order, has_password
                      FROM ssh_hosts
                      ORDER BY sort_order ASC, COALESCE(last_connected_at, 0) DESC, id ASC",
                 )
@@ -365,7 +370,7 @@ impl SshHostsStore {
         self.db.with_conn(|conn| {
             conn.query_row(
                 "SELECT id, name, host, port, user, identity_file, proxy_jump, extra_args,
-                        group_name, tags, notes, last_connected_at, sort_order
+                        group_name, tags, notes, last_connected_at, sort_order, has_password
                  FROM ssh_hosts
                  WHERE id = ?1",
                 [id],
@@ -406,24 +411,25 @@ impl SshHostsStore {
                 if changes == 0 {
                     return Err(AppError::NotFound(format!("ssh host not found: {id}")));
                 }
-                let last_connected_at: Option<i64> = conn
+                let (last_connected_at, has_pw_raw): (Option<i64>, i64) = conn
                     .query_row(
-                        "SELECT last_connected_at FROM ssh_hosts WHERE id = ?1",
+                        "SELECT last_connected_at, has_password FROM ssh_hosts WHERE id = ?1",
                         [id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .map_err(|e| AppError::Db(e.to_string()))?;
                 Ok(SshHost {
                     id: Some(id),
                     last_connected_at,
+                    has_password: has_pw_raw != 0,
                     ..valid
                 })
             } else {
                 conn.execute(
                     "INSERT INTO ssh_hosts
                      (name, host, port, user, identity_file, proxy_jump, extra_args,
-                      group_name, tags, notes, last_connected_at, sort_order)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      group_name, tags, notes, last_connected_at, sort_order, has_password)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
                     rusqlite::params![
                         valid.name,
                         valid.host,
@@ -443,9 +449,25 @@ impl SshHostsStore {
                 let id = conn.last_insert_rowid();
                 Ok(SshHost {
                     id: Some(id),
+                    has_password: false,
                     ..valid
                 })
             }
+        })
+    }
+
+    pub fn set_has_password(&self, id: i64, has_password: bool) -> AppResult<()> {
+        self.db.with_conn(|conn| {
+            let changes = conn
+                .execute(
+                    "UPDATE ssh_hosts SET has_password = ?1 WHERE id = ?2",
+                    rusqlite::params![i64::from(has_password), id],
+                )
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            if changes == 0 {
+                return Err(AppError::NotFound(format!("ssh host not found: {id}")));
+            }
+            Ok(())
         })
     }
 
@@ -488,6 +510,7 @@ mod tests {
             notes: Some("line1\nline2".to_string()),
             last_connected_at: None,
             sort_order: 0,
+            has_password: false,
         }
     }
 
