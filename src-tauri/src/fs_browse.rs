@@ -658,8 +658,10 @@ mod tests {
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
-            fs::create_dir_all(&path).expect("create temp dir");
+            let raw = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&raw).expect("create temp dir");
+            let canonical = fs::canonicalize(&raw).unwrap_or(raw);
+            let path = PathBuf::from(format_display_path(&canonical));
             Self { path }
         }
     }
@@ -739,12 +741,15 @@ mod tests {
         assert_eq!(PathBuf::from(&resolved_home), home);
 
         let resolved_tilde_fwd =
-            resolve_existing_dir_with_home("~/sub", None, Some(&home)).unwrap();
-        assert_eq!(PathBuf::from(&resolved_tilde_fwd), sub);
+            resolve_existing_dir_with_home("~/sub/child", None, Some(&home)).unwrap();
+        assert_eq!(PathBuf::from(&resolved_tilde_fwd), child);
 
-        let resolved_tilde_back =
-            resolve_existing_dir_with_home(r"~\sub\child", None, Some(&home)).unwrap();
-        assert_eq!(PathBuf::from(&resolved_tilde_back), child);
+        #[cfg(windows)]
+        {
+            let resolved_tilde_back =
+                resolve_existing_dir_with_home(r"~\sub\child", None, Some(&home)).unwrap();
+            assert_eq!(PathBuf::from(&resolved_tilde_back), child);
+        }
 
         let resolved_rel = resolve_existing_dir_with_home(
             "child",
@@ -762,13 +767,24 @@ mod tests {
         .unwrap();
         assert_eq!(PathBuf::from(&resolved_parent), sub);
 
-        let resolved_dot_parent = resolve_existing_dir_with_home(
-            r".\sub\child\..",
+        let resolved_dot_parent_fwd = resolve_existing_dir_with_home(
+            "./sub/child/..",
             Some(home.to_str().unwrap()),
             Some(&home),
         )
         .unwrap();
-        assert_eq!(PathBuf::from(&resolved_dot_parent), sub);
+        assert_eq!(PathBuf::from(&resolved_dot_parent_fwd), sub);
+
+        #[cfg(windows)]
+        {
+            let resolved_dot_parent = resolve_existing_dir_with_home(
+                r".\sub\child\..",
+                Some(home.to_str().unwrap()),
+                Some(&home),
+            )
+            .unwrap();
+            assert_eq!(PathBuf::from(&resolved_dot_parent), sub);
+        }
 
         // Must reject nonexistent dir and regular files.
         assert!(resolve_existing_dir_with_home(

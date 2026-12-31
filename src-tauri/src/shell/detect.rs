@@ -310,10 +310,18 @@ mod tests {
     fn detect_profiles_always_puts_cmd_first() {
         let profiles = detect_profiles();
         assert!(!profiles.is_empty());
-        assert_eq!(profiles[0].name, "cmd");
-        assert_eq!(profiles[0].command, "cmd.exe");
-        assert!(profiles[0].args.is_empty());
-        assert!(profiles[0].shell_integration);
+        #[cfg(windows)]
+        {
+            assert_eq!(profiles[0].name, "cmd");
+            assert_eq!(profiles[0].command, "cmd.exe");
+            assert!(profiles[0].args.is_empty());
+            assert!(profiles[0].shell_integration);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!profiles[0].name.is_empty());
+            assert!(!profiles[0].command.is_empty());
+        }
     }
 
     #[test]
@@ -344,6 +352,7 @@ mod tests {
         assert_eq!(parse_wsl_distros(&with_nuls), vec!["Ubuntu", "Debian"]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn find_git_bash_resolves_usr_bin_and_bin_bash() {
         let git_cmd = Path::new(r"D:\Program Files\Git\cmd\git.exe");
