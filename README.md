@@ -101,3 +101,22 @@ cargo tauri build
 构建产物位置：
 - 便携版单文件：`src-tauri/target/release/zysecmd.exe`
 - NSIS 安装包：`src-tauri/target/release/bundle/nsis/zysecmd_*_x64-setup.exe`
+
+## 跨平台构建（GitHub Actions）
+
+仓库已配置 `.github/workflows/release.yml` 与 `.github/workflows/ci.yml`：
+
+- 推送版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）时，自动在 GitHub Actions 上构建并发布以下平台的安装包到 Releases：
+  - **Windows x64**：NSIS 安装包（`.exe`）
+  - **Linux x64**：`AppImage` 与 `.deb`
+  - **macOS**：Apple Silicon（`aarch64-apple-darwin`）与 Intel（`x86_64-apple-darwin`）`.dmg`
+- 也可在 GitHub 仓库的 **Actions → Release** 页面点击 **Run workflow** 手动触发全平台编译并下载构建产物（Artifacts）。
+
+## 许可协议
+
+本项目采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（源码可见 / 非商用许可）：
+
+- 允许个人学习、研究、测试及非商业用途下的使用、修改与分发（须保留本协议与版权声明）。
+- **未经作者书面许可，禁止用于商业用途或闭源商业二次分发。**
+
+Copyright (c) 2026 一根大师 (`lolmmsky`)
