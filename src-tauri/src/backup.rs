@@ -2,14 +2,15 @@ use crate::config::{validate_config, AppConfig};
 use crate::error::{AppError, AppResult};
 use crate::fs_browse::validate_safe_local_path;
 use crate::shell::ShellProfile;
-use crate::store::dir_favorites::{clean_favorite_path, derive_dir_name};
+use crate::store::dir_favorites::{clean_favorite_path, resolve_dir_favorite_name};
+use crate::store::favorites::validate_favorite;
 use crate::store::{
     normalize_path_key, validate_ssh_host, Db, DirFavorite, DirFavoritesStore, Favorite,
     FavoritesStore, SshHost, SshHostsStore, LAST_SESSION_KEY,
 };
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const BACKUP_SCHEMA_VERSION: u32 = 1;
 pub const MAX_BACKUP_BYTES: usize = 5 * 1024 * 1024;
@@ -109,21 +110,6 @@ fn has_control_char(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn clean_opt_str(raw: Option<&str>, label: &str) -> AppResult<Option<String>> {
-    let Some(s) = raw else {
-        return Ok(None);
-    };
-    if has_control_char(s) {
-        return Err(AppError::InvalidInput(format!("{label} 包含非法控制字符")));
-    }
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_string()))
-    }
-}
-
 /// Parses and validates an imported backup bundle before any database or config writes occur.
 /// Local shell `profiles` are always preserved so cross-machine backups stay runnable.
 pub fn prepare_and_validate_backup(
@@ -156,38 +142,24 @@ pub fn prepare_and_validate_backup(
     };
     let _ = validate_config(&next_cfg)?;
 
-    for fav in &mut bundle.favorites {
-        if has_control_char(&fav.name) {
-            return Err(AppError::InvalidInput("备份中的收藏命令名称包含非法控制字符".to_string()));
-        }
-        let name = fav.name.trim().to_string();
-        if name.is_empty() {
-            return Err(AppError::InvalidInput("备份中的收藏命令名称不能为空".to_string()));
-        }
-        if fav.template.trim().is_empty() {
-            return Err(AppError::InvalidInput("备份中的收藏命令模板不能为空".to_string()));
-        }
-        fav.name = name;
-        fav.description = clean_opt_str(fav.description.as_deref(), "收藏命令说明")?;
-        fav.tags = clean_opt_str(fav.tags.as_deref(), "收藏命令标签")?;
-        fav.shell = clean_opt_str(fav.shell.as_deref(), "收藏命令 Shell")?;
+    let mut validated_favs = Vec::with_capacity(bundle.favorites.len());
+    for fav in &bundle.favorites {
+        validated_favs.push(validate_favorite(fav)?);
     }
+    bundle.favorites = validated_favs;
 
     for df in &mut bundle.dir_favorites {
         let cleaned_path = clean_favorite_path(&df.path)?;
         validate_safe_local_path(&cleaned_path)?;
-        if has_control_char(&df.name) {
-            return Err(AppError::InvalidInput("备份中的收藏目录名称包含非法控制字符".to_string()));
-        }
-        let name = match df.name.trim() {
-            "" => derive_dir_name(&cleaned_path),
-            other => other.to_string(),
-        };
+        let name = resolve_dir_favorite_name(Some(&df.name), &cleaned_path)?;
         df.path = cleaned_path;
         df.name = name;
     }
 
     for layout in &mut bundle.layouts {
+        if has_control_char(&layout.name) {
+            return Err(AppError::InvalidInput("备份中的启动配置名称包含非法控制字符".to_string()));
+        }
         let name = layout.name.trim().to_string();
         if name.is_empty() {
             return Err(AppError::InvalidInput("备份中的启动配置名称不能为空".to_string()));
@@ -211,9 +183,32 @@ pub fn prepare_and_validate_backup(
     Ok((bundle, next_cfg))
 }
 
-fn load_existing_favorites_map(tx: &Transaction<'_>) -> AppResult<HashMap<(String, String), i64>> {
+type FavoriteMergeKey = (String, String, String);
+type SshMergeKey = (String, String, u16, String, String, String, String);
+
+fn favorite_merge_key(fav: &Favorite) -> FavoriteMergeKey {
+    (
+        fav.name.trim().to_string(),
+        fav.template.clone(),
+        fav.shell.as_deref().unwrap_or("").to_lowercase(),
+    )
+}
+
+fn ssh_merge_key(host: &SshHost) -> SshMergeKey {
+    (
+        host.name.to_lowercase(),
+        host.host.to_lowercase(),
+        host.port,
+        host.user.as_deref().unwrap_or("").to_lowercase(),
+        host.proxy_jump.as_deref().unwrap_or("").to_lowercase(),
+        host.identity_file.as_deref().unwrap_or("").to_lowercase(),
+        host.group_name.as_deref().unwrap_or("").to_lowercase(),
+    )
+}
+
+fn load_existing_favorites_map(tx: &Transaction<'_>) -> AppResult<HashMap<FavoriteMergeKey, i64>> {
     let mut stmt = tx
-        .prepare("SELECT id, name, template FROM favorites")
+        .prepare("SELECT id, name, template, shell FROM favorites")
         .map_err(|e| AppError::Db(e.to_string()))?;
     let rows = stmt
         .query_map([], |row| {
@@ -221,13 +216,19 @@ fn load_existing_favorites_map(tx: &Transaction<'_>) -> AppResult<HashMap<(Strin
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })
         .map_err(|e| AppError::Db(e.to_string()))?;
     let mut map = HashMap::new();
     for row in rows {
-        let (id, name, template) = row.map_err(|e| AppError::Db(e.to_string()))?;
-        map.entry((name.trim().to_string(), template)).or_insert(id);
+        let (id, name, template, shell) = row.map_err(|e| AppError::Db(e.to_string()))?;
+        let key = (
+            name.trim().to_string(),
+            template,
+            shell.as_deref().unwrap_or("").to_lowercase(),
+        );
+        map.entry(key).or_insert(id);
     }
     Ok(map)
 }
@@ -247,9 +248,12 @@ fn load_existing_dir_favorites_map(tx: &Transaction<'_>) -> AppResult<HashMap<St
     Ok(map)
 }
 
-fn load_existing_ssh_map(tx: &Transaction<'_>) -> AppResult<HashMap<(String, String, u16), i64>> {
+fn load_existing_ssh_map(tx: &Transaction<'_>) -> AppResult<HashMap<SshMergeKey, i64>> {
     let mut stmt = tx
-        .prepare("SELECT id, name, host, port FROM ssh_hosts")
+        .prepare(
+            "SELECT id, name, host, port, user, proxy_jump, identity_file, group_name
+             FROM ssh_hosts",
+        )
         .map_err(|e| AppError::Db(e.to_string()))?;
     let rows = stmt
         .query_map([], |row| {
@@ -259,14 +263,27 @@ fn load_existing_ssh_map(tx: &Transaction<'_>) -> AppResult<HashMap<(String, Str
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 u16::try_from(port_raw).unwrap_or(22).max(1),
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })
         .map_err(|e| AppError::Db(e.to_string()))?;
     let mut map = HashMap::new();
     for row in rows {
-        let (id, name, host, port) = row.map_err(|e| AppError::Db(e.to_string()))?;
-        map.entry((name.to_lowercase(), host.to_lowercase(), port))
-            .or_insert(id);
+        let (id, name, host, port, user, proxy_jump, identity_file, group_name) =
+            row.map_err(|e| AppError::Db(e.to_string()))?;
+        let key = (
+            name.to_lowercase(),
+            host.to_lowercase(),
+            port,
+            user.as_deref().unwrap_or("").to_lowercase(),
+            proxy_jump.as_deref().unwrap_or("").to_lowercase(),
+            identity_file.as_deref().unwrap_or("").to_lowercase(),
+            group_name.as_deref().unwrap_or("").to_lowercase(),
+        );
+        map.entry(key).or_insert(id);
     }
     Ok(map)
 }
@@ -288,24 +305,48 @@ pub fn apply_db_import_tx(
             .map_err(|e| AppError::Db(e.to_string()))?;
     }
 
-    let mut fav_map = load_existing_favorites_map(tx)?;
-    let mut fav_count = 0usize;
+    let mut fav_map = if mode == BackupImportMode::Merge {
+        load_existing_favorites_map(tx)?
+    } else {
+        HashMap::new()
+    };
+    let mut touched_favs: HashSet<i64> = HashSet::new();
     for fav in &bundle.favorites {
-        let key = (fav.name.clone(), fav.template.clone());
-        if let Some(&existing_id) = fav_map.get(&key) {
+        if mode == BackupImportMode::Merge {
+            let key = favorite_merge_key(fav);
+            if let Some(&existing_id) = fav_map.get(&key) {
+                tx.execute(
+                    "UPDATE favorites
+                     SET description = ?1, tags = ?2, shell = ?3, sort_order = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![
+                        fav.description,
+                        fav.tags,
+                        fav.shell,
+                        fav.sort_order,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| AppError::Db(e.to_string()))?;
+                touched_favs.insert(existing_id);
+                continue;
+            }
             tx.execute(
-                "UPDATE favorites
-                 SET description = ?1, tags = ?2, shell = ?3, sort_order = ?4
-                 WHERE id = ?5",
+                "INSERT INTO favorites (name, template, description, tags, shell, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 rusqlite::params![
+                    fav.name,
+                    fav.template,
                     fav.description,
                     fav.tags,
                     fav.shell,
-                    fav.sort_order,
-                    existing_id
+                    fav.sort_order
                 ],
             )
             .map_err(|e| AppError::Db(e.to_string()))?;
+            let id = tx.last_insert_rowid();
+            fav_map.insert(key, id);
+            touched_favs.insert(id);
         } else {
             tx.execute(
                 "INSERT INTO favorites (name, template, description, tags, shell, sort_order)
@@ -320,13 +361,12 @@ pub fn apply_db_import_tx(
                 ],
             )
             .map_err(|e| AppError::Db(e.to_string()))?;
-            fav_map.insert(key, tx.last_insert_rowid());
+            touched_favs.insert(tx.last_insert_rowid());
         }
-        fav_count += 1;
     }
 
     let mut dir_map = load_existing_dir_favorites_map(tx)?;
-    let mut dir_count = 0usize;
+    let mut touched_dirs: HashSet<i64> = HashSet::new();
     for df in &bundle.dir_favorites {
         let key = normalize_path_key(&df.path);
         if let Some(&existing_id) = dir_map.get(&key) {
@@ -335,6 +375,7 @@ pub fn apply_db_import_tx(
                 rusqlite::params![df.name, df.sort_order, existing_id],
             )
             .map_err(|e| AppError::Db(e.to_string()))?;
+            touched_dirs.insert(existing_id);
         } else {
             let created_at = if df.created_at > 0 { df.created_at } else { now_ms };
             tx.execute(
@@ -343,12 +384,13 @@ pub fn apply_db_import_tx(
                 rusqlite::params![df.name, df.path, df.sort_order, created_at],
             )
             .map_err(|e| AppError::Db(e.to_string()))?;
-            dir_map.insert(key, tx.last_insert_rowid());
+            let id = tx.last_insert_rowid();
+            dir_map.insert(key, id);
+            touched_dirs.insert(id);
         }
-        dir_count += 1;
     }
 
-    let mut layout_count = 0usize;
+    let mut touched_layouts: HashSet<String> = HashSet::new();
     for layout in &bundle.layouts {
         let updated_at = if layout.updated_at > 0 {
             layout.updated_at
@@ -364,20 +406,49 @@ pub fn apply_db_import_tx(
             rusqlite::params![layout.name, layout.json, updated_at],
         )
         .map_err(|e| AppError::Db(e.to_string()))?;
-        layout_count += 1;
+        touched_layouts.insert(layout.name.clone());
     }
 
-    let mut ssh_map = load_existing_ssh_map(tx)?;
-    let mut ssh_count = 0usize;
+    let mut ssh_map = if mode == BackupImportMode::Merge {
+        load_existing_ssh_map(tx)?
+    } else {
+        HashMap::new()
+    };
+    let mut touched_ssh: HashSet<i64> = HashSet::new();
     for host in &bundle.ssh_hosts {
-        let key = (host.name.to_lowercase(), host.host.to_lowercase(), host.port);
-        if let Some(&existing_id) = ssh_map.get(&key) {
+        if mode == BackupImportMode::Merge {
+            let key = ssh_merge_key(host);
+            if let Some(&existing_id) = ssh_map.get(&key) {
+                tx.execute(
+                    "UPDATE ssh_hosts
+                     SET name = ?1, host = ?2, port = ?3, user = ?4,
+                         identity_file = ?5, proxy_jump = ?6, extra_args = ?7,
+                         group_name = ?8, tags = ?9, notes = ?10, sort_order = ?11
+                     WHERE id = ?12",
+                    rusqlite::params![
+                        host.name,
+                        host.host,
+                        i64::from(host.port),
+                        host.user,
+                        host.identity_file,
+                        host.proxy_jump,
+                        host.extra_args,
+                        host.group_name,
+                        host.tags,
+                        host.notes,
+                        host.sort_order,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| AppError::Db(e.to_string()))?;
+                touched_ssh.insert(existing_id);
+                continue;
+            }
             tx.execute(
-                "UPDATE ssh_hosts
-                 SET name = ?1, host = ?2, port = ?3, user = ?4,
-                     identity_file = ?5, proxy_jump = ?6, extra_args = ?7,
-                     group_name = ?8, tags = ?9, notes = ?10, sort_order = ?11
-                 WHERE id = ?12",
+                "INSERT INTO ssh_hosts
+                 (name, host, port, user, identity_file, proxy_jump, extra_args,
+                  group_name, tags, notes, last_connected_at, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![
                     host.name,
                     host.host,
@@ -389,11 +460,14 @@ pub fn apply_db_import_tx(
                     host.group_name,
                     host.tags,
                     host.notes,
-                    host.sort_order,
-                    existing_id
+                    host.last_connected_at,
+                    host.sort_order
                 ],
             )
             .map_err(|e| AppError::Db(e.to_string()))?;
+            let id = tx.last_insert_rowid();
+            ssh_map.insert(key, id);
+            touched_ssh.insert(id);
         } else {
             tx.execute(
                 "INSERT INTO ssh_hosts
@@ -416,24 +490,48 @@ pub fn apply_db_import_tx(
                 ],
             )
             .map_err(|e| AppError::Db(e.to_string()))?;
-            ssh_map.insert(key, tx.last_insert_rowid());
+            touched_ssh.insert(tx.last_insert_rowid());
         }
-        ssh_count += 1;
     }
 
     Ok(BackupImportReport {
         config_applied: true,
-        favorites_count: fav_count,
-        dir_favorites_count: dir_count,
-        layouts_count: layout_count,
-        ssh_hosts_count: ssh_count,
+        favorites_count: touched_favs.len(),
+        dir_favorites_count: touched_dirs.len(),
+        layouts_count: touched_layouts.len(),
+        ssh_hosts_count: touched_ssh.len(),
         hotkey_warning: None,
     })
 }
 
-/// Applies DB import inside a transaction and runs `on_before_commit` (e.g. writing
-/// `config.toml`) before committing so any config-write error rolls back SQLite atomically.
-/// Lock order is strictly `db` mutex -> `on_before_commit` (`config_manager.write_lock`).
+/// Applies DB import inside a transaction, runs `on_before_commit` (e.g. writing
+/// `config.toml` to disk) before committing, and invokes `on_commit_failed` if
+/// `tx.commit()` fails after `on_before_commit` succeeded so disk config rolls back.
+/// Lock order is strictly `config_manager.apply_lock` -> `db` -> `config_manager.write_lock`.
+pub fn apply_db_import_with_hooks<F, R>(
+    db: &Db,
+    bundle: &BackupBundle,
+    mode: BackupImportMode,
+    now_ms: i64,
+    on_before_commit: F,
+    on_commit_failed: R,
+) -> AppResult<BackupImportReport>
+where
+    F: FnOnce() -> AppResult<()>,
+    R: FnOnce(),
+{
+    db.with_conn(|conn| {
+        let tx = crate::store::db::immediate_transaction(conn)?;
+        let report = apply_db_import_tx(&tx, bundle, mode, now_ms)?;
+        on_before_commit()?;
+        if let Err(err) = tx.commit() {
+            on_commit_failed();
+            return Err(AppError::Db(err.to_string()));
+        }
+        Ok(report)
+    })
+}
+
 pub fn apply_db_import_with_commit_hook<F>(
     db: &Db,
     bundle: &BackupBundle,
@@ -444,15 +542,7 @@ pub fn apply_db_import_with_commit_hook<F>(
 where
     F: FnOnce() -> AppResult<()>,
 {
-    db.with_conn(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Db(e.to_string()))?;
-        let report = apply_db_import_tx(&tx, bundle, mode, now_ms)?;
-        on_before_commit()?;
-        tx.commit().map_err(|e| AppError::Db(e.to_string()))?;
-        Ok(report)
-    })
+    apply_db_import_with_hooks(db, bundle, mode, now_ms, on_before_commit, || {})
 }
 
 pub fn apply_db_import(
@@ -691,5 +781,120 @@ mod tests {
         assert_eq!(DirFavoritesStore::new(dst_db.clone()).list().unwrap().len(), 1);
         assert_eq!(SshHostsStore::new(dst_db).list().unwrap().len(), 1);
         let _ = local_profiles;
+    }
+
+    #[test]
+    fn backup_preserves_distinct_ssh_and_favorites_and_dedups_counts() {
+        let local_profiles = sample_profiles("cmd.exe");
+        let base_db = Db::open_in_memory().unwrap();
+        let base_json =
+            export_backup(&base_db, &AppConfig::with_profiles(local_profiles.clone()), 1).unwrap();
+        let mut bundle: BackupBundle = serde_json::from_str(&base_json).unwrap();
+
+        // Two favorites with same (name, template) but different shell.
+        bundle.favorites.push(Favorite {
+            id: None,
+            name: "Run".to_string(),
+            template: "ls".to_string(),
+            description: None,
+            tags: None,
+            shell: Some("pwsh".to_string()),
+            sort_order: 0,
+        });
+        bundle.favorites.push(Favorite {
+            id: None,
+            name: "Run".to_string(),
+            template: "ls".to_string(),
+            description: None,
+            tags: None,
+            shell: Some("bash".to_string()),
+            sort_order: 1,
+        });
+
+        // Two SSH hosts with same (name, host, port) but different user.
+        let make_ssh = |user: &str| SshHost {
+            id: None,
+            name: "App".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            user: Some(user.to_string()),
+            identity_file: None,
+            proxy_jump: None,
+            extra_args: None,
+            group_name: Some("prod".to_string()),
+            tags: None,
+            notes: None,
+            last_connected_at: None,
+            sort_order: 0,
+        };
+        bundle.ssh_hosts.push(make_ssh("alice"));
+        bundle.ssh_hosts.push(make_ssh("bob"));
+
+        // Duplicate dir_favorites and layouts must report deduplicated counts.
+        bundle.dir_favorites.push(DirFavorite {
+            id: None,
+            name: "A".to_string(),
+            path: r"C:\work".to_string(),
+            sort_order: 0,
+            created_at: 1,
+        });
+        bundle.dir_favorites.push(DirFavorite {
+            id: None,
+            name: "B".to_string(),
+            path: "c:/work/".to_string(),
+            sort_order: 1,
+            created_at: 2,
+        });
+        bundle.layouts.push(BackupLayout {
+            name: "ws".to_string(),
+            json: "{}".to_string(),
+            updated_at: 1,
+        });
+        bundle.layouts.push(BackupLayout {
+            name: "ws".to_string(),
+            json: r#"{"v":2}"#.to_string(),
+            updated_at: 2,
+        });
+
+        let dst_db = Db::open_in_memory().unwrap();
+        let merge_report = apply_db_import(&dst_db, &bundle, BackupImportMode::Merge, 100).unwrap();
+        assert_eq!(merge_report.favorites_count, 2);
+        assert_eq!(merge_report.ssh_hosts_count, 2);
+        assert_eq!(merge_report.dir_favorites_count, 1);
+        assert_eq!(merge_report.layouts_count, 1);
+        assert_eq!(FavoritesStore::new(dst_db.clone()).list().unwrap().len(), 2);
+        assert_eq!(SshHostsStore::new(dst_db.clone()).list().unwrap().len(), 2);
+
+        let replace_report =
+            apply_db_import(&dst_db, &bundle, BackupImportMode::Replace, 200).unwrap();
+        assert_eq!(replace_report.favorites_count, 2);
+        assert_eq!(replace_report.ssh_hosts_count, 2);
+        assert_eq!(replace_report.dir_favorites_count, 1);
+        assert_eq!(replace_report.layouts_count, 1);
+        assert_eq!(FavoritesStore::new(dst_db.clone()).list().unwrap().len(), 2);
+        assert_eq!(SshHostsStore::new(dst_db).list().unwrap().len(), 2);
+
+        // Regression (#1): backup JSON containing RCE ProxyJump payload must be rejected.
+        let mut rce_bundle: BackupBundle = serde_json::from_str(&base_json).unwrap();
+        rce_bundle.ssh_hosts.push(SshHost {
+            id: None,
+            name: "RCE".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            user: None,
+            identity_file: None,
+            proxy_jump: Some("%r".to_string()),
+            extra_args: Some(r#"-l "127.0.0.1 -oProxyCommand=calc.exe""#.to_string()),
+            group_name: None,
+            tags: None,
+            notes: None,
+            last_connected_at: None,
+            sort_order: 0,
+        });
+        assert!(prepare_and_validate_backup(
+            &serde_json::to_string(&rce_bundle).unwrap(),
+            local_profiles,
+        )
+        .is_err());
     }
 }

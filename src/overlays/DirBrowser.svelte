@@ -173,7 +173,7 @@
     clickTimer = setTimeout(() => {
       clickTimer = null;
       void loadDir(entry.path);
-    }, 180);
+    }, 300);
   }
 
   function handleEntryDoubleClick(entry: DirEntryInfo) {
@@ -430,7 +430,7 @@
       </div>
     {/if}
 
-    <div class="entries-list" role="list" aria-label="子目录列表" bind:this={listEl}>
+    <div class="entries-list" role="list" aria-label="子目录列表" tabindex="-1" bind:this={listEl}>
       {#if loading && !listing}
         <div class="empty-state">加载目录中...</div>
       {:else if filteredEntries.length === 0}

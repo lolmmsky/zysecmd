@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CmdLineCapture } from './cmdCapture';
+import { CmdLineCapture, extractPastedCmdLines } from './cmdCapture';
 
 describe('CmdLineCapture', () => {
   it('returns null before onPromptReady is called', () => {
@@ -125,5 +125,30 @@ describe('CmdLineCapture', () => {
     expect(capturedArgs).toEqual([4, 8]);
     expect(cmd).toBe(' echo hi');
     expect(capture.isReady()).toBe(false);
+  });
+
+  it('strips recorded prompt prefix after terminal resize reflow and parses multi-line pastes', () => {
+    const capture = new CmdLineCapture();
+    capture.onPromptReady(4, 12, 80, 'L:\\测试\\proj>');
+    expect(capture.getPromptCols()).toBe(80);
+    expect(
+      capture.extractCommandAfterPromptPrefix(() => 'L:\\测试\\proj>cargo check  ', 2),
+    ).toBe('cargo check');
+
+    expect(extractPastedCmdLines('echo 1\r\n  echo secret\r\necho 2\r\ntrailing')).toEqual({
+      firstLine: 'echo 1',
+      extraLines: ['  echo secret', 'echo 2'],
+      hasSubmit: true,
+    });
+    expect(extractPastedCmdLines('echo 1\r\x03echo cancelled\r')).toEqual({
+      firstLine: 'echo 1',
+      extraLines: [],
+      hasSubmit: true,
+    });
+    expect(extractPastedCmdLines('plain text')).toEqual({
+      firstLine: 'plain text',
+      extraLines: [],
+      hasSubmit: false,
+    });
   });
 });

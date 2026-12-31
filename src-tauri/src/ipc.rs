@@ -13,7 +13,7 @@ use crate::store::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,6 +37,14 @@ pub struct AppBootstrapPayload {
     pub layout_json: Option<String>,
     pub start_hidden: bool,
     pub dir_favorites: Vec<DirFavorite>,
+    pub is_primary: bool,
+    pub pending_cwds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimaryChangedPayload {
+    pub is_primary: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +76,9 @@ pub struct AppState {
     pub config_manager: Arc<ConfigManager>,
     pub app_exiting: Arc<AtomicBool>,
     pub initial_start_hidden: AtomicBool,
+    pub primary_window_label: Mutex<String>,
+    pub bootstrapped_windows: Mutex<HashSet<String>>,
+    pub pending_open_cwds: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl AppState {
@@ -82,6 +93,46 @@ impl AppState {
     pub fn is_exiting(&self) -> bool {
         self.app_exiting.load(Ordering::SeqCst)
     }
+
+    pub fn is_window_bootstrapped(&self, label: &str) -> bool {
+        self.bootstrapped_windows.lock().contains(label)
+    }
+
+    pub fn queue_open_cwd_if_unbootstrapped(&self, label: &str, cwd: &str) -> bool {
+        let bootstrapped = self.bootstrapped_windows.lock();
+        if bootstrapped.contains(label) {
+            return false;
+        }
+        self.pending_open_cwds
+            .lock()
+            .entry(label.to_string())
+            .or_default()
+            .push(cwd.to_string());
+        true
+    }
+}
+
+pub(crate) fn select_next_primary(current: &str, alive_labels: &[String]) -> Option<String> {
+    if alive_labels.iter().any(|l| l == current) {
+        return Some(current.to_string());
+    }
+    if alive_labels.iter().any(|l| l == "main") {
+        return Some("main".to_string());
+    }
+    alive_labels.iter().min().cloned()
+}
+
+pub(crate) fn choose_new_window_label(alive_labels: &[String], uuid_simple: &str) -> String {
+    if alive_labels.is_empty() {
+        "main".to_string()
+    } else {
+        format!("win-{uuid_simple}")
+    }
+}
+
+pub(crate) fn should_ignore_secondary_launch(argv: &[String]) -> bool {
+    crate::autostart::is_autostart_arg(argv)
+        && crate::context_menu::parse_cwd_from_args(argv).is_none()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +145,7 @@ struct PromptReadyPayload {
 #[serde(rename_all = "camelCase")]
 struct CommandStartPayload {
     pane_id: String,
+    seq: u64,
     command: Option<String>,
     started_at: i64,
 }
@@ -102,6 +154,7 @@ struct CommandStartPayload {
 #[serde(rename_all = "camelCase")]
 struct CommandEndPayload {
     pane_id: String,
+    seq: u64,
     exit_code: Option<i32>,
     duration_ms: Option<i64>,
     command: Option<String>,
@@ -131,6 +184,7 @@ pub fn pty_spawn(
     cwd: Option<String>,
     cols: u16,
     rows: u16,
+    pane_id: Option<String>,
     on_data: Channel<InvokeResponseBody>,
 ) -> AppResult<SpawnResult> {
     let profile_spec = state
@@ -165,14 +219,18 @@ pub fn pty_spawn(
         cwd,
         cols,
         rows,
+        pane_id,
         data_sink,
         event_sink,
     )
 }
 
 #[tauri::command]
-pub fn pty_write(state: State<'_, AppState>, pane_id: String, data: String) -> AppResult<()> {
-    state.pty_manager.write(&pane_id, data.as_bytes())
+pub async fn pty_write(state: State<'_, AppState>, pane_id: String, data: String) -> AppResult<()> {
+    let manager = Arc::clone(&state.pty_manager);
+    tauri::async_runtime::spawn_blocking(move || manager.write(&pane_id, data.as_bytes()))
+        .await
+        .map_err(|e| AppError::Pty(format!("failed to join pty_write task: {e}")))?
 }
 
 #[tauri::command]
@@ -358,6 +416,7 @@ pub async fn config_update(
     let handles = state.handles();
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _apply_guard = config_manager.lock_apply();
         let prev_cfg = config_manager.get();
         let mut candidate = config;
         if candidate.profiles.is_empty() {
@@ -365,7 +424,9 @@ pub async fn config_update(
         }
         let _ = crate::config::validate_config(&candidate)?;
         let prev_hotkey = prev_cfg.general.global_hotkey;
-        let hotkey_changed = prev_hotkey.trim() != candidate.general.global_hotkey.trim();
+        let desired_hk = candidate.general.global_hotkey.trim();
+        let hotkey_changed = prev_hotkey.trim() != desired_hk
+            || (!desired_hk.is_empty() && !crate::hotkey::is_registered());
         if hotkey_changed {
             crate::hotkey::update_hotkey(&app_handle, &candidate.general.global_hotkey)?;
         }
@@ -415,6 +476,18 @@ pub fn app_bootstrap(
     let label = window.label();
     let bootstrap = state.window_bootstrap.lock().remove(label);
 
+    let is_primary = {
+        let mut primary = state.primary_window_label.lock();
+        if *primary == label {
+            true
+        } else if window.app_handle().get_webview_window(primary.as_str()).is_none() {
+            *primary = label.to_string();
+            true
+        } else {
+            false
+        }
+    };
+
     let layout_json = if let Some(name) = bootstrap.as_ref().and_then(|b| b.layout_name.as_deref()) {
         match state.layouts_store.load(name) {
             Ok(json) => json,
@@ -423,7 +496,7 @@ pub fn app_bootstrap(
                 None
             }
         }
-    } else if label == "main"
+    } else if is_primary
         && bootstrap
             .as_ref()
             .and_then(|b| b.initial_cwd.as_deref())
@@ -441,10 +514,21 @@ pub fn app_bootstrap(
         None
     };
 
-    let start_hidden = if label == "main" {
+    let start_hidden = if is_primary {
         state.initial_start_hidden.swap(false, Ordering::SeqCst)
+            && !window.is_visible().unwrap_or(false)
     } else {
         false
+    };
+
+    let pending_cwds = {
+        let mut bootstrapped = state.bootstrapped_windows.lock();
+        bootstrapped.insert(label.to_string());
+        state
+            .pending_open_cwds
+            .lock()
+            .remove(label)
+            .unwrap_or_default()
     };
 
     let dir_favorites = match state.dir_favorites_store.list() {
@@ -462,50 +546,116 @@ pub fn app_bootstrap(
         layout_json,
         start_hidden,
         dir_favorites,
+        is_primary,
+        pending_cwds,
     })
 }
 
-pub fn show_and_focus_main(app: &AppHandle, suppress_default_tab: bool) -> AppResult<bool> {
-    let Some(main_win) = app.get_webview_window("main") else {
-        return Ok(false);
+pub fn resolve_primary_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let alive_map = app.webview_windows();
+    if alive_map.is_empty() {
+        return None;
+    }
+    let alive_labels: Vec<String> = alive_map.keys().cloned().collect();
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut primary = state.primary_window_label.lock();
+        let next = select_next_primary(&primary, &alive_labels)?;
+        if *primary != next {
+            *primary = next.clone();
+        }
+        return alive_map.get(&next).cloned();
+    }
+    alive_map
+        .get("main")
+        .cloned()
+        .or_else(|| alive_labels.iter().min().and_then(|k| alive_map.get(k).cloned()))
+}
+
+pub fn on_window_destroyed(app: &AppHandle, label: &str) {
+    let promoted = if let Some(state) = app.try_state::<AppState>() {
+        state.window_bootstrap.lock().remove(label);
+        state.bootstrapped_windows.lock().remove(label);
+        state.pending_open_cwds.lock().remove(label);
+        let mut primary = state.primary_window_label.lock();
+        if *primary == label {
+            let alive_labels: Vec<String> = app
+                .webview_windows()
+                .into_keys()
+                .filter(|k| k != label)
+                .collect();
+            if let Some(next) = select_next_primary("", &alive_labels) {
+                *primary = next.clone();
+                Some(next)
+            } else {
+                *primary = "main".to_string();
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
+
+    if let Some(next_label) = promoted {
+        if let Err(err) = app.emit_to(
+            &next_label,
+            "app://primary-changed",
+            PrimaryChangedPayload { is_primary: true },
+        ) {
+            tracing::debug!("failed to emit app://primary-changed to {next_label}: {err}");
+        }
+    }
+}
+
+pub fn show_and_focus_primary(
+    app: &AppHandle,
+    suppress_default_tab: bool,
+) -> AppResult<Option<String>> {
+    let Some(win) = resolve_primary_window(app) else {
+        return Ok(None);
+    };
+    let label = win.label().to_string();
     if let Some(state) = app.try_state::<AppState>() {
         state.initial_start_hidden.store(false, Ordering::SeqCst);
     }
-    main_win
-        .show()
-        .map_err(|e| AppError::Tauri(e.to_string()))?;
-    let _ = main_win.unminimize();
-    let _ = main_win.set_focus();
+    win.show().map_err(|e| AppError::Tauri(e.to_string()))?;
+    let _ = win.unminimize();
+    let _ = win.set_focus();
     if let Err(err) = app.emit_to(
-        "main",
+        &label,
         "app://window-shown",
         WindowShownPayload {
             suppress_default_tab,
         },
     ) {
-        tracing::debug!("failed to emit app://window-shown to main: {err}");
+        tracing::debug!("failed to emit app://window-shown to {label}: {err}");
     }
-    Ok(true)
+    Ok(Some(label))
+}
+
+pub fn show_and_focus_main(app: &AppHandle, suppress_default_tab: bool) -> AppResult<bool> {
+    Ok(show_and_focus_primary(app, suppress_default_tab)?.is_some())
 }
 
 pub fn toggle_main_window(app: &AppHandle) -> AppResult<()> {
-    let Some(main_win) = app.get_webview_window("main") else {
+    let Some(primary_win) = resolve_primary_window(app) else {
         return create_app_window(app, None, None, None);
     };
-    let visible = main_win.is_visible().unwrap_or(false);
-    let minimized = main_win.is_minimized().unwrap_or(false);
-    let focused = main_win.is_focused().unwrap_or(false);
+    let label = primary_win.label().to_string();
+    let visible = primary_win.is_visible().unwrap_or(false);
+    let minimized = primary_win.is_minimized().unwrap_or(false);
+    let focused = primary_win.is_focused().unwrap_or(false);
     if visible && !minimized && focused {
-        main_win
+        primary_win
             .hide()
             .map_err(|e| AppError::Tauri(e.to_string()))?;
-        if let Err(err) = app.emit_to("main", "app://window-hidden", ()) {
-            tracing::debug!("failed to emit app://window-hidden to main: {err}");
+        if let Err(err) = app.emit_to(&label, "app://window-hidden", ()) {
+            tracing::debug!("failed to emit app://window-hidden to {label}: {err}");
         }
         Ok(())
     } else {
-        let _ = show_and_focus_main(app, false)?;
+        let _ = show_and_focus_primary(app, false)?;
         Ok(())
     }
 }
@@ -650,6 +800,7 @@ pub fn pty_spawn_ssh(
     target: crate::ssh::SshConnectTarget,
     cols: u16,
     rows: u16,
+    pane_id: Option<String>,
     on_data: Channel<InvokeResponseBody>,
 ) -> AppResult<SpawnResult> {
     let ssh_bin = crate::ssh::resolve_ssh_binary()
@@ -680,6 +831,7 @@ pub fn pty_spawn_ssh(
         None,
         cols,
         rows,
+        pane_id,
         data_sink,
         event_sink,
     )?;
@@ -720,12 +872,15 @@ pub async fn backup_import(
     let ssh_hosts_store = state.ssh_hosts_store.clone();
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _apply_guard = config_manager.lock_apply();
         let prev_cfg = config_manager.get();
         let (bundle, mut next_cfg) =
             crate::backup::prepare_and_validate_backup(&json, prev_cfg.profiles.clone())?;
 
         let prev_hotkey = prev_cfg.general.global_hotkey.clone();
-        let mut hotkey_changed = prev_hotkey.trim() != next_cfg.general.global_hotkey.trim();
+        let desired_hk = next_cfg.general.global_hotkey.trim();
+        let mut hotkey_changed = prev_hotkey.trim() != desired_hk
+            || (!desired_hk.is_empty() && !crate::hotkey::is_registered());
         let mut hotkey_warning: Option<String> = None;
         if hotkey_changed {
             if let Err(err) =
@@ -737,17 +892,22 @@ pub async fn backup_import(
             }
         }
 
-        let mut report = match crate::backup::apply_db_import_with_commit_hook(
+        let mut pending_filter = None;
+        let mut report = match crate::backup::apply_db_import_with_hooks(
             &db,
             &bundle,
             mode,
             now_unix_ms(),
             || {
-                let _ = config_manager.update_with(next_cfg.clone(), |saved, filter| {
-                    apply_config_to_handles(saved, filter, &handles);
-                    emit_config_changed(&app_handle, saved);
-                })?;
+                pending_filter = Some(config_manager.write_disk_only(&next_cfg)?);
                 Ok(())
+            },
+            || {
+                if let Err(restore_err) = config_manager.restore_disk_only(&prev_cfg) {
+                    tracing::error!(
+                        "failed to restore config.toml after backup commit failure: {restore_err}"
+                    );
+                }
             },
         ) {
             Ok(report) => report,
@@ -758,6 +918,13 @@ pub async fn backup_import(
                 return Err(err);
             }
         };
+
+        if let Some(filter) = pending_filter {
+            config_manager.commit_memory_only(next_cfg, filter, |saved, f| {
+                apply_config_to_handles(saved, f, &handles);
+                emit_config_changed(&app_handle, saved);
+            });
+        }
         report.hotkey_warning = hotkey_warning;
 
         emit_dir_favorites_changed(&app_handle, &dir_favorites_store);
@@ -774,7 +941,8 @@ pub fn create_app_window(
     initial_state: Option<String>,
     initial_cwd: Option<String>,
 ) -> AppResult<()> {
-    let label = format!("win-{}", uuid::Uuid::new_v4().simple());
+    let alive_labels: Vec<String> = app.webview_windows().into_keys().collect();
+    let label = choose_new_window_label(&alive_labels, &uuid::Uuid::new_v4().simple().to_string());
     let has_bootstrap = layout_name.is_some() || initial_state.is_some() || initial_cwd.is_some();
 
     if has_bootstrap {
@@ -787,6 +955,11 @@ pub fn create_app_window(
                     initial_cwd,
                 },
             );
+        }
+    }
+    if label == "main" {
+        if let Some(state) = app.try_state::<AppState>() {
+            *state.primary_window_label.lock() = "main".to_string();
         }
     }
 
@@ -807,17 +980,13 @@ pub fn create_app_window(
         }
     };
 
-    if has_bootstrap {
-        let app_handle = app.clone();
-        let label_for_cleanup = label;
-        window.on_window_event(move |event| {
-            if matches!(event, WindowEvent::Destroyed) {
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    state.window_bootstrap.lock().remove(&label_for_cleanup);
-                }
-            }
-        });
-    }
+    let app_handle = app.clone();
+    let label_for_cleanup = label;
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            on_window_destroyed(&app_handle, &label_for_cleanup);
+        }
+    });
 
     Ok(())
 }
@@ -846,6 +1015,7 @@ fn persist_shell_event(
             }
         }
         ShellLifecycleEvent::CommandEnd {
+            seq: _,
             exit_code,
             duration_ms,
             command: Some(cmd),
@@ -886,6 +1056,7 @@ fn emit_shell_event(
             },
         ),
         ShellLifecycleEvent::CommandStart {
+            seq,
             command,
             started_at,
         } => {
@@ -895,12 +1066,14 @@ fn emit_shell_event(
                 "shell://command-start",
                 CommandStartPayload {
                     pane_id: ctx.pane_id,
+                    seq,
                     command,
                     started_at,
                 },
             )
         }
         ShellLifecycleEvent::CommandEnd {
+            seq,
             exit_code,
             duration_ms,
             command,
@@ -911,6 +1084,7 @@ fn emit_shell_event(
                 "shell://command-end",
                 CommandEndPayload {
                     pane_id: ctx.pane_id,
+                    seq,
                     exit_code,
                     duration_ms,
                     command,
@@ -975,6 +1149,7 @@ mod tests {
                 "cmd",
                 Some("L:\\aisoft\\rustcmd"),
                 ShellLifecycleEvent::CommandEnd {
+                    seq: 1,
                     exit_code: None,
                     duration_ms: Some(120),
                     command: Some("dir".to_string()),
@@ -997,6 +1172,7 @@ mod tests {
                 "pwsh",
                 Some("L:\\aisoft\\rustcmd"),
                 ShellLifecycleEvent::CommandEnd {
+                    seq: 2,
                     exit_code: Some(0),
                     duration_ms: Some(100),
                     command: Some("git status".to_string()),
@@ -1019,6 +1195,7 @@ mod tests {
                 "pwsh",
                 Some("L:\\aisoft\\rustcmd"),
                 ShellLifecycleEvent::CommandEnd {
+                    seq: 3,
                     exit_code: Some(1),
                     duration_ms: Some(250),
                     command: Some("cargo test".to_string()),
@@ -1035,6 +1212,7 @@ mod tests {
                 "pwsh",
                 Some("L:\\aisoft\\rustcmd"),
                 ShellLifecycleEvent::CommandEnd {
+                    seq: 4,
                     exit_code: Some(0),
                     duration_ms: Some(50),
                     command: Some(" echo hidden".to_string()),
@@ -1051,6 +1229,7 @@ mod tests {
                 "git-bash",
                 Some("/tmp"),
                 ShellLifecycleEvent::CommandEnd {
+                    seq: 5,
                     exit_code: Some(0),
                     duration_ms: Some(30),
                     command: Some("curl -H token=secret".to_string()),
@@ -1089,6 +1268,7 @@ mod tests {
             "cmd",
             Some("L:\\aisoft\\rustcmd"),
             ShellLifecycleEvent::CommandEnd {
+                seq: 6,
                 exit_code: Some(2),
                 duration_ms: Some(90),
                 command: Some("findstr foo bar".to_string()),
@@ -1127,5 +1307,31 @@ mod tests {
             redact_command_for_event(Some("mysql -u root -p secret".to_string()), &filter),
             None
         );
+    }
+
+    #[test]
+    fn primary_window_promotion_and_secondary_autostart_rules() {
+        let alive_both = vec!["main".to_string(), "win-b".to_string(), "win-a".to_string()];
+        assert_eq!(select_next_primary("win-b", &alive_both), Some("win-b".to_string()));
+        assert_eq!(select_next_primary("gone", &alive_both), Some("main".to_string()));
+
+        let no_main = vec!["win-b".to_string(), "win-a".to_string()];
+        assert_eq!(select_next_primary("main", &no_main), Some("win-a".to_string()));
+        assert_eq!(select_next_primary("main", &[]), None);
+
+        assert_eq!(choose_new_window_label(&[], "abc"), "main");
+        assert_eq!(choose_new_window_label(&["win-1".to_string()], "abc"), "win-abc");
+
+        assert!(should_ignore_secondary_launch(&[
+            "zysecmd.exe".to_string(),
+            "--autostart".to_string()
+        ]));
+        assert!(!should_ignore_secondary_launch(&[
+            "zysecmd.exe".to_string(),
+            "--autostart".to_string(),
+            "--cwd".to_string(),
+            r"C:\work".to_string()
+        ]));
+        assert!(!should_ignore_secondary_launch(&["zysecmd.exe".to_string()]));
     }
 }

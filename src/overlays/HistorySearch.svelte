@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { historyDelete, historySearch, type HistoryHit } from '../ipc';
   import { formatRelativeTime } from './format';
 
@@ -21,6 +21,9 @@
 
   let requestSeq = 0;
   let lastQuery = '';
+  let mounted = true;
+  const pendingDeletes = new Set<string>();
+  const deletedCommands = new Set<string>();
 
   async function fetchResults(nextQuery: string, currentCwd: string | null) {
     const seq = ++requestSeq;
@@ -35,19 +38,22 @@
         cwd: currentCwd,
         limit: 50,
       });
-      if (seq !== requestSeq) return;
-      hits = results;
+      if (!mounted || seq !== requestSeq) return;
+      const filtered = results.filter(
+        (hit) => !pendingDeletes.has(hit.command) && !deletedCommands.has(hit.command),
+      );
+      hits = filtered;
       if (queryChanged) {
         selectedIndex = 0;
-      } else if (selectedIndex >= results.length) {
-        selectedIndex = Math.max(0, results.length - 1);
+      } else if (selectedIndex >= filtered.length) {
+        selectedIndex = Math.max(0, filtered.length - 1);
       }
       scrollSelectedIntoView();
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (!mounted || seq !== requestSeq) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      if (seq === requestSeq) {
+      if (mounted && seq === requestSeq) {
         loading = false;
       }
     }
@@ -72,18 +78,22 @@
 
   async function removeEntry(command: string) {
     errorMsg = null;
-    const seqAtStart = requestSeq;
+    pendingDeletes.add(command);
     try {
       await historyDelete(command);
-      if (requestSeq === seqAtStart) {
-        hits = hits.filter((hit) => hit.command !== command);
-        if (selectedIndex >= hits.length) {
-          selectedIndex = Math.max(0, hits.length - 1);
-        }
+      deletedCommands.add(command);
+      if (!mounted) return;
+      hits = hits.filter((hit) => hit.command !== command);
+      if (selectedIndex >= hits.length) {
+        selectedIndex = Math.max(0, hits.length - 1);
       }
       inputEl?.focus();
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
+      if (mounted) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      pendingDeletes.delete(command);
     }
   }
 
@@ -121,6 +131,10 @@
 
   onMount(() => {
     inputEl?.focus();
+  });
+
+  onDestroy(() => {
+    mounted = false;
   });
 </script>
 

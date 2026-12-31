@@ -21,14 +21,14 @@ use crate::store::{
     PrivacyFilter, SshHostsStore,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_window_state::StateFlags;
 
 const LOG_RETENTION_FILES: usize = 7;
@@ -125,89 +125,17 @@ fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::Worke
     Some(guard)
 }
 
+struct LogGuard(#[allow(dead_code)] Option<tracing_appender::non_blocking::WorkerGuard>);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let data_dir = resolve_data_dir();
-    let _log_guard = init_logging(&data_dir);
-    tracing::info!(
-        "starting zysecmd v{} (data_dir={})",
-        env!("CARGO_PKG_VERSION"),
-        data_dir.display()
-    );
-    let scripts = materialize_scripts(&data_dir)
-        .expect("failed to materialize shell integration scripts");
-    let db = Db::open(&data_dir.join("data.db")).expect("failed to open sqlite database");
-    let history_store = HistoryStore::new(db.clone());
-    let dir_store = DirStore::new(db.clone());
-    let dir_favorites_store = DirFavoritesStore::new(db.clone());
-    let favorites_store = FavoritesStore::new(db.clone());
-    let ssh_hosts_store = SshHostsStore::new(db.clone());
-    let layouts_store = LayoutsStore::new(db.clone());
-    let config_manager = Arc::new(
-        ConfigManager::load_or_create_with(&data_dir, detect_profiles)
-            .expect("failed to load or create config.toml"),
-    );
-    let initial_cfg = config_manager.get();
-    let privacy_filter = validate_config(&initial_cfg).unwrap_or_else(|err| {
-        tracing::error!("invalid initial config filter: {err}; falling back to default filter");
-        PrivacyFilter::default_filter()
-    });
-    {
-        let prune_store = history_store.clone();
-        let retention_days = initial_cfg.history.retention_days;
-        let _ = std::thread::Builder::new()
-            .name("zysecmd-history-prune".to_string())
-            .spawn(move || {
-                if let Err(err) = prune_store.prune(retention_days, now_unix_ms()) {
-                    tracing::warn!("failed to prune command_runs: {err}");
-                }
-            });
-    }
-    let initial_args: Vec<String> = std::env::args().collect();
-    let initial_cwd = context_menu::parse_cwd_from_args(&initial_args);
-    let launched_via_autostart = autostart::is_autostart_arg(&initial_args);
-    let start_hidden =
-        launched_via_autostart && initial_cfg.general.minimize_to_tray && initial_cwd.is_none();
-    if start_hidden {
-        tracing::info!("launched with --autostart; starting hidden in system tray");
-    }
-    let mut initial_bootstrap = HashMap::<String, WindowBootstrap>::new();
-    if let Some(cwd) = initial_cwd {
-        tracing::info!("initial launch cwd from CLI: {cwd}");
-        initial_bootstrap.insert(
-            "main".to_string(),
-            WindowBootstrap {
-                layout_name: None,
-                initial_state: None,
-                initial_cwd: Some(cwd),
-            },
-        );
-    }
-    let app_state = AppState {
-        pty_manager: Arc::new(PtyManager::new(scripts)),
-        profiles: Arc::new(RwLock::new(initial_cfg.profiles)),
-        data_dir,
-        db,
-        window_bootstrap: Mutex::new(initial_bootstrap),
-        history_store,
-        dir_store,
-        dir_favorites_store,
-        favorites_store,
-        ssh_hosts_store,
-        layouts_store,
-        privacy_filter: Arc::new(RwLock::new(privacy_filter)),
-        capture_from_shell: Arc::new(AtomicBool::new(initial_cfg.history.capture_from_shell)),
-        config_manager,
-        app_exiting: Arc::new(AtomicBool::new(false)),
-        initial_start_hidden: AtomicBool::new(start_hidden),
-    };
-    let initial_hotkey = initial_cfg.general.global_hotkey.clone();
-    let watcher_manager = Arc::clone(&app_state.config_manager);
-    let watcher_handles = app_state.handles();
-
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if app.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
+                return;
+            }
+            if ipc::should_ignore_secondary_launch(&argv) {
+                tracing::info!("ignoring secondary --autostart launch");
                 return;
             }
             let initial_cwd = context_menu::parse_cwd_from_args(&argv);
@@ -216,29 +144,36 @@ pub fn run() {
                 if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
                     return;
                 }
-                let main_hidden = handle
-                    .get_webview_window("main")
-                    .map(|w| !w.is_visible().unwrap_or(false))
-                    .unwrap_or(false);
-                if main_hidden {
-                    match ipc::show_and_focus_main(&handle, initial_cwd.is_some()) {
-                        Ok(true) => {
-                            if let Some(cwd) = initial_cwd {
-                                if let Err(err) = handle.emit_to(
-                                    "main",
-                                    "app://open-cwd",
-                                    ipc::OpenCwdPayload { cwd },
-                                ) {
-                                    tracing::warn!(
-                                        "failed to emit app://open-cwd to main: {err}"
-                                    );
+                if let Some(primary) = ipc::resolve_primary_window(&handle) {
+                    let hidden = !primary.is_visible().unwrap_or(false);
+                    if hidden {
+                        let label = primary.label().to_string();
+                        let queued_cwd = initial_cwd.as_deref().is_some_and(|cwd| {
+                            handle
+                                .try_state::<AppState>()
+                                .is_some_and(|s| s.queue_open_cwd_if_unbootstrapped(&label, cwd))
+                        });
+                        match ipc::show_and_focus_primary(&handle, initial_cwd.is_some()) {
+                            Ok(Some(shown_label)) => {
+                                if let Some(cwd) = initial_cwd {
+                                    if !queued_cwd {
+                                        if let Err(err) = handle.emit_to(
+                                            &shown_label,
+                                            "app://open-cwd",
+                                            ipc::OpenCwdPayload { cwd },
+                                        ) {
+                                            tracing::warn!(
+                                                "failed to emit app://open-cwd to {shown_label}: {err}"
+                                            );
+                                        }
+                                    }
                                 }
+                                return;
                             }
-                            return;
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            tracing::error!("failed to show hidden main window: {err}");
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::error!("failed to show hidden primary window: {err}");
+                            }
                         }
                     }
                 }
@@ -254,11 +189,105 @@ pub fn run() {
                 .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
                 .build(),
         )
-        .manage(app_state)
         .setup(move |app| {
-            watcher_manager.start_watcher(app.handle().clone(), watcher_handles);
+            // Defer all disk/DB/log/thread initialization until after `single_instance`
+            // has claimed ownership so secondary launches exit without racing on state files.
+            let data_dir = resolve_data_dir();
+            let log_guard = init_logging(&data_dir);
+            tracing::info!(
+                "starting zysecmd v{} (data_dir={})",
+                env!("CARGO_PKG_VERSION"),
+                data_dir.display()
+            );
+            let scripts = materialize_scripts(&data_dir)
+                .expect("failed to materialize shell integration scripts");
+            let db = Db::open(&data_dir.join("data.db")).expect("failed to open sqlite database");
+            let history_store = HistoryStore::new(db.clone());
+            let dir_store = DirStore::new(db.clone());
+            let dir_favorites_store = DirFavoritesStore::new(db.clone());
+            let favorites_store = FavoritesStore::new(db.clone());
+            let ssh_hosts_store = SshHostsStore::new(db.clone());
+            let layouts_store = LayoutsStore::new(db.clone());
+            let config_manager = Arc::new(
+                ConfigManager::load_or_create_with(&data_dir, detect_profiles)
+                    .expect("failed to load or create config.toml"),
+            );
+            let initial_cfg = config_manager.get();
+            let privacy_filter = validate_config(&initial_cfg).unwrap_or_else(|err| {
+                tracing::error!(
+                    "invalid initial config filter: {err}; falling back to default filter"
+                );
+                PrivacyFilter::default_filter()
+            });
+            {
+                let prune_store = history_store.clone();
+                let retention_days = initial_cfg.history.retention_days;
+                let _ = std::thread::Builder::new()
+                    .name("zysecmd-history-prune".to_string())
+                    .spawn(move || {
+                        if let Err(err) = prune_store.prune(retention_days, now_unix_ms()) {
+                            tracing::warn!("failed to prune command_runs: {err}");
+                        }
+                    });
+            }
+            let initial_args: Vec<String> = std::env::args().collect();
+            let initial_cwd = context_menu::parse_cwd_from_args(&initial_args);
+            let launched_via_autostart = autostart::is_autostart_arg(&initial_args);
+            let start_hidden = launched_via_autostart
+                && initial_cfg.general.minimize_to_tray
+                && initial_cwd.is_none();
+            if start_hidden {
+                tracing::info!("launched with --autostart; starting hidden in system tray");
+            }
+            let mut initial_bootstrap = HashMap::<String, WindowBootstrap>::new();
+            if let Some(cwd) = initial_cwd {
+                tracing::info!("initial launch cwd from CLI: {cwd}");
+                initial_bootstrap.insert(
+                    "main".to_string(),
+                    WindowBootstrap {
+                        layout_name: None,
+                        initial_state: None,
+                        initial_cwd: Some(cwd),
+                    },
+                );
+            }
+            let app_state = AppState {
+                pty_manager: Arc::new(PtyManager::new(scripts)),
+                profiles: Arc::new(RwLock::new(initial_cfg.profiles)),
+                data_dir,
+                db,
+                window_bootstrap: Mutex::new(initial_bootstrap),
+                history_store,
+                dir_store,
+                dir_favorites_store,
+                favorites_store,
+                ssh_hosts_store,
+                layouts_store,
+                privacy_filter: Arc::new(RwLock::new(privacy_filter)),
+                capture_from_shell: Arc::new(AtomicBool::new(
+                    initial_cfg.history.capture_from_shell,
+                )),
+                config_manager: Arc::clone(&config_manager),
+                app_exiting: Arc::new(AtomicBool::new(false)),
+                initial_start_hidden: AtomicBool::new(start_hidden),
+                primary_window_label: Mutex::new("main".to_string()),
+                bootstrapped_windows: Mutex::new(HashSet::new()),
+                pending_open_cwds: Mutex::new(HashMap::new()),
+            };
+            let initial_hotkey = initial_cfg.general.global_hotkey.clone();
+            let watcher_handles = app_state.handles();
+            app.manage(LogGuard(log_guard));
+            app.manage(app_state);
+
+            config_manager.start_watcher(app.handle().clone(), watcher_handles);
             hotkey::init_on_main_thread(app.handle(), &initial_hotkey);
             if let Some(main_win) = app.get_webview_window("main") {
+                let app_for_destroy = app.handle().clone();
+                main_win.on_window_event(move |event| {
+                    if matches!(event, WindowEvent::Destroyed) {
+                        ipc::on_window_destroyed(&app_for_destroy, "main");
+                    }
+                });
                 if start_hidden {
                     if let Err(err) = main_win.hide() {
                         tracing::warn!("failed to hide main window on autostart: {err}");
@@ -295,9 +324,9 @@ pub fn run() {
                             if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
                                 return;
                             }
-                            match ipc::show_and_focus_main(&handle, false) {
-                                Ok(true) => {}
-                                Ok(false) => {
+                            match ipc::show_and_focus_primary(&handle, false) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
                                     if let Err(err) =
                                         ipc::create_app_window(&handle, None, None, None)
                                     {
@@ -307,7 +336,7 @@ pub fn run() {
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::error!("failed to show main window from tray: {err}");
+                                    tracing::error!("failed to show primary window from tray: {err}");
                                 }
                             }
                         });
@@ -330,8 +359,9 @@ pub fn run() {
                         if let Some(state) = app.try_state::<AppState>() {
                             state.app_exiting.store(true, Ordering::SeqCst);
                         }
-                        if app.get_webview_window("main").is_some() {
-                            let _ = app.emit_to("main", "app://quit-requested", ());
+                        if let Some(primary) = ipc::resolve_primary_window(app) {
+                            let label = primary.label().to_string();
+                            let _ = app.emit_to(&label, "app://quit-requested", ());
                             let handle = app.clone();
                             let _ = std::thread::Builder::new()
                                 .name("zysecmd-quit-fallback".to_string())
@@ -367,9 +397,9 @@ pub fn run() {
                             if handle.try_state::<AppState>().is_some_and(|s| s.is_exiting()) {
                                 return;
                             }
-                            match ipc::show_and_focus_main(&handle, false) {
-                                Ok(true) => {}
-                                Ok(false) => {
+                            match ipc::show_and_focus_primary(&handle, false) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
                                     if let Err(err) =
                                         ipc::create_app_window(&handle, None, None, None)
                                     {
@@ -380,7 +410,7 @@ pub fn run() {
                                 }
                                 Err(err) => {
                                     tracing::error!(
-                                        "failed to show main window on tray click: {err}"
+                                        "failed to show primary window on tray click: {err}"
                                     );
                                 }
                             }

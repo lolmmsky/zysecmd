@@ -132,7 +132,7 @@ export const BUILTIN_THEMES: Record<string, TerminalTheme> = {
 const STRICT_HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const STRICT_RGB_RE =
   /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(\d*\.?\d+))?\s*\)$/i;
-const STRICT_NUMBER_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
+const STRICT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function isSafeHexColor(value: unknown): value is string {
   return typeof value === 'string' && STRICT_HEX_RE.test(value);
@@ -324,10 +324,13 @@ export function importWindowsTerminalTheme(jsonText: string): TerminalTheme {
       : 'Imported WT Theme';
   const background = normalizeHexColor(obj.background, 'background');
   const foreground = normalizeHexColor(obj.foreground, 'foreground');
-  const cursor = normalizeHexColor(obj.cursorColor, 'cursorColor');
+  const cursor =
+    typeof obj.cursorColor === 'string' && obj.cursorColor.trim().length > 0
+      ? normalizeHexColor(obj.cursorColor, 'cursorColor')
+      : foreground;
   const isDark = isDarkColor(background);
   const selectionBackground =
-    obj.selectionBackground !== undefined && obj.selectionBackground !== null
+    typeof obj.selectionBackground === 'string' && obj.selectionBackground.trim().length > 0
       ? normalizeHexColor(obj.selectionBackground, 'selectionBackground')
       : defaultSelectionBg(isDark);
 
@@ -507,7 +510,9 @@ export function importItermColors(plistXml: string, name = 'Imported iTerm Theme
   const entries = parseTopLevelDictEntries(cleaned.slice(innerStart, innerEnd));
   const background = parseItermColorEntry(entries, 'Background Color');
   const foreground = parseItermColorEntry(entries, 'Foreground Color');
-  const cursor = parseItermColorEntry(entries, 'Cursor Color');
+  const cursor = entries.has('Cursor Color')
+    ? parseItermColorEntry(entries, 'Cursor Color')
+    : foreground;
   const isDark = isDarkColor(background);
   const selectionBackground = entries.has('Selection Color')
     ? parseItermColorEntry(entries, 'Selection Color')

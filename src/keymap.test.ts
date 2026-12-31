@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyActionOverride,
   buildEffectiveShortcuts,
   DEFAULT_KEYBINDINGS,
   normalizeCombo,
+  normalizeComboString,
   resolveAction,
   type KeyEventLike,
 } from './keymap';
@@ -122,5 +124,42 @@ describe('keymap', () => {
     expect(customized.has('find')).toBe(false);
     expect(customized.get('history_search')).toBe('ctrl+k');
     expect(customized.get('command_palette')).toBe('alt+shift+p');
+  });
+
+  it('normalizeComboString supports plus key, canonical ordering, and rejects malformed combos', () => {
+    expect(normalizeComboString('ctrl++')).toBe('ctrl++');
+    expect(normalizeComboString('ctrl+shift++')).toBe('ctrl+shift++');
+    expect(normalizeComboString('ctrl+plus')).toBe('ctrl++');
+    expect(normalizeComboString('+')).toBe('+');
+    expect(normalizeComboString('Shift+Ctrl+T')).toBe('ctrl+shift+t');
+    expect(normalizeComboString('ctrl+')).toBe('');
+    expect(normalizeComboString('ctrl++a')).toBe('');
+    expect(normalizeComboString('ctrl+shift')).toBe('');
+  });
+
+  it('handles BTreeMap-ordered unbind collisions and swapping defaults cleanly', () => {
+    const collided = { 'alt+ctrl+k': 'find', 'ctrl+alt+k': '' };
+    expect(resolveAction(ev({ key: 'k', ctrlKey: true, altKey: true }), collided, true)).toBe(
+      'find',
+    );
+    expect(buildEffectiveShortcuts(collided, true).get('find')).toBe('ctrl+alt+k');
+
+    const step1 = applyActionOverride({}, 'find', 'ctrl+f', 'ctrl+r');
+    expect(step1.ok).toBe(true);
+    if (!step1.ok) return;
+    const step2 = applyActionOverride(step1.keybindings, 'history_search', 'ctrl+r', 'ctrl+f');
+    expect(step2.ok).toBe(true);
+    if (!step2.ok) return;
+    expect(resolveAction(ev({ key: 'r', ctrlKey: true }), step2.keybindings, true)).toBe('find');
+    expect(resolveAction(ev({ key: 'f', ctrlKey: true }), step2.keybindings, true)).toBe(
+      'history_search',
+    );
+
+    const normalizedSave = applyActionOverride({}, 'find', 'ctrl+f', 'Shift+Alt+K');
+    expect(normalizedSave).toEqual({
+      ok: true,
+      keybindings: { 'ctrl+f': '', 'alt+shift+k': 'find' },
+    });
+    expect(applyActionOverride({}, 'find', 'ctrl+f', 'ctrl+').ok).toBe(false);
   });
 });

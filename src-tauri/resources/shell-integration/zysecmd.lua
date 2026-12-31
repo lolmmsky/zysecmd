@@ -55,10 +55,36 @@ end
 
 local has_run = false
 local announced = false
+local pf_ran_this_cycle = false
+
+local function build_osc133_d()
+    if not has_run then
+        return ""
+    end
+    has_run = false
+    if type(os.geterrorlevel) == "function" then
+        local ok, ec = pcall(os.geterrorlevel)
+        if ok and type(ec) == "number" then
+            return ESC .. "]133;D;" .. tostring(math.floor(ec)) .. BEL
+        end
+    end
+    return ESC .. "]133;D" .. BEL
+end
+
+local function build_osc7()
+    if type(os.getcwd) == "function" then
+        local ok, cwd = pcall(os.getcwd)
+        if ok and type(cwd) == "string" and #cwd > 0 then
+            return ESC .. "]7;file:///" .. percent_encode_path(cwd) .. BEL
+        end
+    end
+    return ""
+end
 
 local pf = clink.promptfilter(99)
 function pf:filter(prompt)
     prompt = prompt or ""
+    pf_ran_this_cycle = true
     local prefix = ""
 
     if not announced then
@@ -66,25 +92,10 @@ function pf:filter(prompt)
         prefix = prefix .. ESC .. "]6973;clink;1" .. BEL
     end
 
-    if has_run then
-        has_run = false
-        if type(os.geterrorlevel) == "function" then
-            local ok, ec = pcall(os.geterrorlevel)
-            if ok and type(ec) == "number" then
-                prefix = prefix .. ESC .. "]133;D;" .. tostring(math.floor(ec)) .. BEL
-            else
-                prefix = prefix .. ESC .. "]133;D" .. BEL
-            end
-        else
-            prefix = prefix .. ESC .. "]133;D" .. BEL
-        end
-    end
+    prefix = prefix .. build_osc133_d()
 
-    if type(os.getcwd) == "function" and not prompt:find("]7;", 1, true) then
-        local ok, cwd = pcall(os.getcwd)
-        if ok and type(cwd) == "string" and #cwd > 0 then
-            prefix = prefix .. ESC .. "]7;file:///" .. percent_encode_path(cwd) .. BEL
-        end
+    if not prompt:find("]7;", 1, true) then
+        prefix = prefix .. build_osc7()
     end
 
     if prompt:find("]133;A", 1, true) then
@@ -93,11 +104,25 @@ function pf:filter(prompt)
     return prefix .. ESC .. "]133;A" .. BEL .. prompt .. ESC .. "]133;B" .. BEL, false
 end
 
+if type(clink.onbeginedit) == "function" then
+    clink.onbeginedit(function()
+        if not pf_ran_this_cycle then
+            local seq = ""
+            if not announced then
+                announced = true
+                seq = seq .. ESC .. "]6973;clink;1" .. BEL
+            end
+            seq = seq .. build_osc133_d() .. build_osc7() .. ESC .. "]133;B" .. BEL
+            emit_seq(seq)
+        end
+        pf_ran_this_cycle = false
+    end)
+end
+
 clink.onendedit(function(line)
-    has_run = true
-    if type(line) == "string" and #line > 0 then
-        emit_seq(ESC .. "]6973;cmd;" .. b64encode(line) .. BEL .. ESC .. "]133;C" .. BEL)
-    else
-        emit_seq(ESC .. "]133;C" .. BEL)
+    if type(line) ~= "string" or not line:match("%S") then
+        return
     end
+    has_run = true
+    emit_seq(ESC .. "]6973;cmd;" .. b64encode(line) .. BEL .. ESC .. "]133;C" .. BEL)
 end)

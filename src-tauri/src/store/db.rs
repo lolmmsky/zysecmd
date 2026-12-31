@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,7 +86,7 @@ impl Db {
         }
         let conn = Connection::open(path).map_err(|e| AppError::Db(e.to_string()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| AppError::Db(e.to_string()))?;
         migrate(&conn)?;
@@ -97,7 +97,7 @@ impl Db {
 
     pub fn open_in_memory() -> AppResult<Self> {
         let conn = Connection::open_in_memory().map_err(|e| AppError::Db(e.to_string()))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
             .map_err(|e| AppError::Db(e.to_string()))?;
         migrate(&conn)?;
         Ok(Self {
@@ -109,6 +109,11 @@ impl Db {
         let mut conn = self.inner.lock();
         f(&mut conn)
     }
+}
+
+pub fn immediate_transaction(conn: &mut Connection) -> AppResult<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| AppError::Db(e.to_string()))
 }
 
 fn migrate(conn: &Connection) -> AppResult<()> {
@@ -124,7 +129,20 @@ pub fn now_unix_ms() -> i64 {
 }
 
 pub fn normalize_path_key(path: &str) -> String {
-    let mut s = path.trim().replace('\\', "/");
+    let raw = path.trim().replace('\\', "/");
+    let mut s = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                s.push('/');
+                prev_slash = true;
+            }
+        } else {
+            s.push(ch);
+            prev_slash = false;
+        }
+    }
     while s.ends_with('/') {
         let is_posix_root = s.len() == 1;
         let bytes = s.as_bytes();
@@ -135,7 +153,19 @@ pub fn normalize_path_key(path: &str) -> String {
         }
         s.pop();
     }
-    s.to_lowercase()
+    let bytes = s.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        s.push('/');
+    }
+    let is_win_drive = s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && s.as_bytes()[2] == b'/';
+    if is_win_drive || cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
 }
 
 #[cfg(test)]
@@ -147,10 +177,14 @@ mod tests {
         assert_eq!(normalize_path_key(r"L:\aisoft\rustcmd"), "l:/aisoft/rustcmd");
         assert_eq!(normalize_path_key("l:/aisoft/rustcmd/"), "l:/aisoft/rustcmd");
         assert_eq!(normalize_path_key("l:/aisoft/rustcmd///"), "l:/aisoft/rustcmd");
+        assert_eq!(normalize_path_key(r"L:\aisoft\\rustcmd"), "l:/aisoft/rustcmd");
         assert_eq!(normalize_path_key(r"C:\"), "c:/");
+        assert_eq!(normalize_path_key("C:"), "c:/");
         assert_eq!(normalize_path_key("C:///"), "c:/");
         assert_eq!(normalize_path_key("/"), "/");
         assert_eq!(normalize_path_key("///"), "/");
+        #[cfg(not(windows))]
+        assert_ne!(normalize_path_key("/Home/User"), normalize_path_key("/home/user"));
     }
 
     #[test]

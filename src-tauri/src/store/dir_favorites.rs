@@ -20,13 +20,8 @@ pub struct DirFavoritesStore {
 }
 
 pub(crate) fn clean_favorite_path(raw: &str) -> AppResult<String> {
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(AppError::InvalidInput("目录路径包含非法控制字符".to_string()));
-    }
-    let mut s = raw.trim().to_string();
-    if s.is_empty() {
-        return Err(AppError::InvalidInput("目录路径不能为空".to_string()));
-    }
+    let safe = crate::fs_browse::validate_safe_local_path(raw)?;
+    let mut s = safe.to_string();
     while s.ends_with('/') || s.ends_with('\\') {
         let is_single_root = s.len() == 1;
         let bytes = s.as_bytes();
@@ -41,6 +36,7 @@ pub(crate) fn clean_favorite_path(raw: &str) -> AppResult<String> {
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         s.push('\\');
     }
+    crate::fs_browse::validate_safe_local_path(&s)?;
     Ok(s)
 }
 
@@ -60,11 +56,19 @@ pub(crate) fn derive_dir_name(cleaned_path: &str) -> String {
         .to_string()
 }
 
-fn resolve_name(raw_name: Option<&str>, cleaned_path: &str) -> String {
-    match raw_name.map(str::trim).filter(|s| !s.is_empty()) {
+pub(crate) fn resolve_dir_favorite_name(
+    raw_name: Option<&str>,
+    cleaned_path: &str,
+) -> AppResult<String> {
+    if let Some(raw) = raw_name {
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(AppError::InvalidInput("收藏目录名称包含非法控制字符".to_string()));
+        }
+    }
+    Ok(match raw_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => name.to_string(),
         None => derive_dir_name(cleaned_path),
-    }
+    })
 }
 
 fn find_by_normalized_key(
@@ -127,12 +131,12 @@ impl DirFavoritesStore {
 
     pub fn upsert(&self, item: DirFavorite, now_ms: i64) -> AppResult<DirFavorite> {
         let cleaned_path = clean_favorite_path(&item.path)?;
-        let name = resolve_name(Some(&item.name), &cleaned_path);
+        let name = resolve_dir_favorite_name(Some(&item.name), &cleaned_path)?;
         let sort_order = item.sort_order;
         let target_key = normalize_path_key(&cleaned_path);
 
         self.db.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| AppError::Db(e.to_string()))?;
+            let tx = crate::store::db::immediate_transaction(conn)?;
 
             let result = if let Some(id) = item.id {
                 if let Some((other_id, _, _)) = find_by_normalized_key(&tx, &target_key)? {
@@ -213,11 +217,11 @@ impl DirFavoritesStore {
         now_ms: i64,
     ) -> AppResult<Option<DirFavorite>> {
         let cleaned_path = clean_favorite_path(path)?;
-        let resolved_name = resolve_name(name, &cleaned_path);
+        let resolved_name = resolve_dir_favorite_name(name, &cleaned_path)?;
         let target_key = normalize_path_key(&cleaned_path);
 
         self.db.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| AppError::Db(e.to_string()))?;
+            let tx = crate::store::db::immediate_transaction(conn)?;
             let result = if let Some((existing_id, _, _)) =
                 find_by_normalized_key(&tx, &target_key)?
             {

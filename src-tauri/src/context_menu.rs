@@ -111,7 +111,9 @@ fn has_non_empty_reg_sz_value(stdout: &str) -> bool {
             let bounded_before = before.ends_with([' ', '\t']);
             let bounded_after = after.is_empty() || after.starts_with([' ', '\t']);
             let value = after.trim();
-            bounded_before && bounded_after && !value.is_empty() && value != "(value not set)"
+            // Reject empty values and localized placeholders like "(value not set)" / "(数值未设置)".
+            let is_unset_placeholder = value.starts_with('(') && value.ends_with(')');
+            bounded_before && bounded_after && !value.is_empty() && !is_unset_placeholder
         } else {
             false
         }
@@ -376,6 +378,11 @@ mod tests {
         assert!(!has_non_empty_reg_sz_value(empty));
         assert!(!has_non_empty_reg_sz_value(unset));
         assert!(!has_non_empty_reg_sz_value(wrong_type));
+
+        let unset_zh = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (默认)    REG_SZ    (数值未设置)\r\n";
+        let unset_jp = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\zysecmd\\command\r\n    (既定)    REG_SZ    (値の設定なし)\r\n";
+        assert!(!has_non_empty_reg_sz_value(unset_zh));
+        assert!(!has_non_empty_reg_sz_value(unset_jp));
     }
 
     #[cfg(windows)]

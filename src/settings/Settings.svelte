@@ -20,7 +20,8 @@
     type RestoreSessionMode,
     type ShellProfile,
   } from '../ipc';
-  import { DEFAULT_KEYBINDINGS } from '../keymap';
+  import { applyActionOverride, DEFAULT_KEYBINDINGS, normalizeComboString } from '../keymap';
+  import { configsEqual, mergeConfigChanges } from './configMerge';
   import {
     BUILTIN_THEMES,
     importItermColors,
@@ -75,8 +76,10 @@
   }
 
   let activeTab = $state<SettingsTab>(makeInitialTab());
+  let baseConfig = $state.raw<AppConfig>(makeInitialDraft());
   let draft = $state<AppConfig>(makeInitialDraft());
   let ignorePatternsText = $state(makeInitialIgnorePatterns());
+  let externalChanged = $state(false);
   let saving = $state(false);
   let errorMsg = $state<string | null>(null);
   let infoMsg = $state<string | null>(null);
@@ -149,20 +152,68 @@
       }
     }
     const overriddenByAction = new Map<string, string>();
-    for (const [combo, action] of Object.entries(draft.keybindings)) {
-      if (action && !overriddenByAction.has(action)) {
+    let defaultUnboundSet = new Set<string>();
+    for (const [rawCombo, action] of Object.entries(draft.keybindings)) {
+      const combo = normalizeComboString(rawCombo) || rawCombo.trim().toLowerCase();
+      if (action === '') {
+        defaultUnboundSet.add(combo);
+      } else if (!overriddenByAction.has(action)) {
         overriddenByAction.set(action, combo);
       }
+    }
+    for (const combo of overriddenByAction.values()) {
+      defaultUnboundSet.delete(combo);
     }
     return Array.from(byAction.entries()).map(([action, defaultCombo]) => ({
       action,
       defaultCombo,
       overrideCombo: overriddenByAction.get(action) ?? '',
-      unbound: draft.keybindings[defaultCombo] === '',
+      unbound: defaultUnboundSet.has(defaultCombo),
     }));
   });
 
   const overrideEntries = $derived(Object.entries(draft.keybindings));
+
+  function buildDraftSnapshot(): AppConfig {
+    const patterns = ignorePatternsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    return {
+      general: { ...draft.general },
+      appearance: { ...draft.appearance },
+      history: { ...draft.history, ignore_patterns: patterns },
+      profiles: draft.profiles.map((p) => ({ ...p, args: [...p.args] })),
+      keybindings: { ...draft.keybindings },
+      custom_themes: Object.fromEntries(
+        Object.entries(draft.custom_themes).map(([k, v]) => [k, { ...v }]),
+      ),
+    };
+  }
+
+  function reloadExternalConfig() {
+    baseConfig = cloneConfig(config);
+    draft = cloneConfig(config);
+    ignorePatternsText = config.history.ignore_patterns.join('\n');
+    externalChanged = false;
+    clearFeedback();
+    infoMsg = '已重新加载最新配置';
+  }
+
+  $effect(() => {
+    const incoming = config;
+    if (configsEqual(incoming, baseConfig)) {
+      return;
+    }
+    if (!configsEqual(buildDraftSnapshot(), baseConfig)) {
+      externalChanged = true;
+      return;
+    }
+    baseConfig = cloneConfig(incoming);
+    draft = cloneConfig(incoming);
+    ignorePatternsText = incoming.history.ignore_patterns.join('\n');
+    externalChanged = false;
+  });
 
   export function handleEscape(): boolean {
     if (pendingReplaceJson !== null) {
@@ -239,11 +290,16 @@
     contextMenuLoading = true;
     contextMenuError = null;
     try {
-      contextMenu = await contextMenuStatus();
+      const next = await contextMenuStatus();
+      if (!mounted) return;
+      contextMenu = next;
     } catch (err) {
+      if (!mounted) return;
       contextMenuError = err instanceof Error ? err.message : String(err);
     } finally {
-      contextMenuLoading = false;
+      if (mounted) {
+        contextMenuLoading = false;
+      }
     }
   }
 
@@ -255,15 +311,19 @@
     contextMenuSuccess = null;
     try {
       const updated = await contextMenuSet(desired);
+      if (!mounted) return;
       contextMenu = updated;
       contextMenuSuccess = updated.registered
         ? '已注册「在此处打开 zysecmd」右键菜单（仅当前用户，无需管理员权限）'
         : '已移除「在此处打开 zysecmd」右键菜单';
     } catch (err) {
+      if (!mounted) return;
       input.checked = contextMenu?.registered ?? false;
       contextMenuError = err instanceof Error ? err.message : String(err);
     } finally {
-      contextMenuBusy = false;
+      if (mounted) {
+        contextMenuBusy = false;
+      }
     }
   }
 
@@ -354,28 +414,25 @@
   }
 
   function setActionOverride(action: string, defaultCombo: string, rawNewCombo: string) {
-    const next = { ...draft.keybindings };
-    for (const [combo, act] of Object.entries(next)) {
-      if (act === action) {
-        delete next[combo];
-      }
+    clearFeedback();
+    const res = applyActionOverride(draft.keybindings, action, defaultCombo, rawNewCombo);
+    if (!res.ok) {
+      errorMsg = res.error;
+      return;
     }
-    const trimmed = rawNewCombo.trim().toLowerCase();
-    if (!trimmed) {
-      delete next[defaultCombo];
-    } else if (trimmed !== defaultCombo) {
-      next[defaultCombo] = '';
-      next[trimmed] = action;
-    } else {
-      delete next[defaultCombo];
-    }
-    draft.keybindings = next;
+    draft.keybindings = res.keybindings;
   }
 
   function addCustomOverride() {
-    const combo = newBindCombo.trim().toLowerCase();
+    clearFeedback();
+    const combo = normalizeComboString(newBindCombo);
     const action = newBindAction.trim();
-    if (!combo) return;
+    if (!combo) {
+      if (newBindCombo.trim()) {
+        errorMsg = `无效的快捷键格式：${newBindCombo.trim()}`;
+      }
+      return;
+    }
     draft.keybindings = {
       ...draft.keybindings,
       [combo]: action,
@@ -442,15 +499,28 @@
           Object.entries(draft.custom_themes).map(([k, v]) => [k, { ...v }]),
         ),
       };
-      const saved = await configUpdate(payload);
+      const latest = await configGet();
+      if (!mounted) return;
+      const merged = mergeConfigChanges(baseConfig, payload, latest);
+      const saved = await configUpdate(merged);
+      if (!mounted) {
+        onSaved?.(saved);
+        return;
+      }
+      baseConfig = cloneConfig(saved);
       draft = cloneConfig(saved);
       ignorePatternsText = saved.history.ignore_patterns.join('\n');
+      externalChanged = false;
       infoMsg = '配置已保存并生效';
       onSaved?.(saved);
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
+      if (mounted) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      saving = false;
+      if (mounted) {
+        saving = false;
+      }
     }
   }
 
@@ -463,13 +533,19 @@
     clearingHistory = true;
     try {
       await historyClear();
-      confirmClearHistory = false;
-      infoMsg = '已清空全部命令历史';
+      if (mounted) {
+        confirmClearHistory = false;
+        infoMsg = '已清空全部命令历史';
+      }
       onHistoryCleared?.();
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
+      if (mounted) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      clearingHistory = false;
+      if (mounted) {
+        clearingHistory = false;
+      }
     }
   }
 
@@ -498,6 +574,7 @@
     backupBusy = true;
     try {
       const json = await backupExport();
+      if (!mounted) return;
       const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -509,9 +586,13 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       backupSuccess = `已导出备份文件：${a.download}`;
     } catch (err) {
-      backupError = err instanceof Error ? err.message : String(err);
+      if (mounted) {
+        backupError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      backupBusy = false;
+      if (mounted) {
+        backupBusy = false;
+      }
     }
   }
 
@@ -523,8 +604,10 @@
       const report = await backupImport(json, mode);
       const refreshed = await configGet();
       if (mounted) {
+        baseConfig = cloneConfig(refreshed);
         draft = cloneConfig(refreshed);
         ignorePatternsText = refreshed.history.ignore_patterns.join('\n');
+        externalChanged = false;
         pendingReplaceJson = null;
         pendingReplaceFileName = '';
         const modeLabel = mode === 'replace' ? '覆盖导入' : '合并导入';
@@ -558,6 +641,7 @@
     }
     try {
       const text = await file.text();
+      if (!mounted) return;
       if (backupMode === 'replace') {
         pendingReplaceJson = text;
         pendingReplaceFileName = file.name;
@@ -565,7 +649,9 @@
         await executeBackupImport(text, 'merge');
       }
     } catch (err) {
-      backupError = err instanceof Error ? err.message : String(err);
+      if (mounted) {
+        backupError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
       input.value = '';
     }
@@ -1198,6 +1284,15 @@
       <div class="footer-status">
         {#if errorMsg}
           <span class="inline-error">{errorMsg}</span>
+        {:else if externalChanged}
+          <span class="inline-error">检测到外部 config.toml 已变更，保存时将自动合并</span>
+          <button
+            type="button"
+            class="btn btn-secondary btn-compact"
+            onclick={reloadExternalConfig}
+          >
+            重新加载外部配置
+          </button>
         {:else if infoMsg}
           <span class="inline-success">{infoMsg}</span>
         {/if}

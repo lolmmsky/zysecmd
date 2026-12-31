@@ -22,18 +22,41 @@ pub struct SpawnResult {
 pub fn resolve_cwd(requested: Option<&str>, home: &Path) -> (PathBuf, Option<String>) {
     match requested {
         Some(raw) if !raw.trim().is_empty() => {
-            let candidate = Path::new(raw);
-            if candidate.is_dir() {
-                (candidate.to_path_buf(), None)
-            } else {
-                (
+            let Ok(safe) = crate::fs_browse::validate_safe_local_path(raw) else {
+                return (
+                    home.to_path_buf(),
+                    Some(format!("目录不安全，已回退到主目录：{raw}")),
+                );
+            };
+            let candidate = Path::new(safe);
+            match crate::fs_browse::resolve_safe_local_path_no_unc_result(candidate, 8) {
+                Ok(resolved) if resolved.is_dir() => (resolved, None),
+                Ok(_) | Err(AppError::NotFound(_)) => (
                     home.to_path_buf(),
                     Some(format!("目录不存在，已回退到主目录：{raw}")),
-                )
+                ),
+                Err(_) => (
+                    home.to_path_buf(),
+                    Some(format!("目录不安全，已回退到主目录：{raw}")),
+                ),
             }
         }
         _ => (home.to_path_buf(), None),
     }
+}
+
+pub fn validate_pane_id(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(AppError::InvalidInput("pane_id 长度无效".to_string()));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(AppError::InvalidInput("pane_id 包含非法字符".to_string()));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub struct PtyManager {
@@ -57,9 +80,20 @@ impl PtyManager {
         cwd: Option<String>,
         cols: u16,
         rows: u16,
+        requested_pane_id: Option<String>,
         on_data: DataSink,
         on_event: EventSink,
     ) -> AppResult<SpawnResult> {
+        let pane_id = match requested_pane_id {
+            Some(raw) => {
+                let valid = validate_pane_id(&raw)?;
+                if self.sessions.lock().contains_key(&valid) {
+                    return Err(AppError::InvalidInput(format!("pane_id 已存在：{valid}")));
+                }
+                valid
+            }
+            None => Uuid::new_v4().to_string(),
+        };
         let (cols, rows) = clamp_pty_size(cols, rows);
         let home = user_home_dir();
         let (resolved_cwd, warning) = resolve_cwd(cwd.as_deref(), &home);
@@ -92,7 +126,6 @@ impl PtyManager {
             .map_err(|e| AppError::Pty(format!("failed to spawn {}: {e}", profile.command)))?;
         drop(pair.slave);
 
-        let pane_id = Uuid::new_v4().to_string();
         let meta = SessionMeta {
             pane_id: pane_id.clone(),
             window_label,
@@ -201,6 +234,17 @@ mod tests {
         assert_eq!(resolved_existing, existing);
         assert_eq!(warning, None);
 
+        for unsafe_dir in [
+            r"\\attacker\share",
+            "//attacker/share",
+            r"\\?\UNC\attacker\share",
+            r"\??\C:\Windows",
+        ] {
+            let (resolved_unsafe, warn) = resolve_cwd(Some(unsafe_dir), &home);
+            assert_eq!(resolved_unsafe, home, "unsafe dir must fall back: {unsafe_dir}");
+            assert!(warn.is_some(), "unsafe dir must warn: {unsafe_dir}");
+        }
+
         let (resolved_none, warning) = resolve_cwd(None, &home);
         assert_eq!(resolved_none, home);
         assert_eq!(warning, None);
@@ -208,5 +252,14 @@ mod tests {
         let (resolved_empty, warning) = resolve_cwd(Some(""), &home);
         assert_eq!(resolved_empty, home);
         assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn validate_pane_id_checks_charset_and_length() {
+        assert_eq!(validate_pane_id("pane_1-abc").unwrap(), "pane_1-abc");
+        assert!(validate_pane_id("").is_err());
+        assert!(validate_pane_id("bad id").is_err());
+        assert!(validate_pane_id("../etc").is_err());
+        assert!(validate_pane_id(&"a".repeat(65)).is_err());
     }
 }

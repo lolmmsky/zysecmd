@@ -20,6 +20,58 @@ pub struct FavoritesStore {
     db: Db,
 }
 
+fn has_control_char(s: &str, allow_newlines: bool) -> bool {
+    s.bytes().any(|b| {
+        if allow_newlines && (b == b'\n' || b == b'\r') {
+            return false;
+        }
+        b < 0x20 || b == 0x7f
+    })
+}
+
+fn normalize_opt_validated(
+    value: Option<&str>,
+    allow_newlines: bool,
+    label: &str,
+) -> AppResult<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if has_control_char(raw, allow_newlines) {
+        return Err(AppError::InvalidInput(format!("{label} 包含非法控制字符")));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+pub fn validate_favorite(item: &Favorite) -> AppResult<Favorite> {
+    if has_control_char(&item.name, false) {
+        return Err(AppError::InvalidInput("收藏命令名称包含非法控制字符".to_string()));
+    }
+    let name = item.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::InvalidInput("favorite name cannot be empty".to_string()));
+    }
+    if item.template.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "favorite template cannot be empty".to_string(),
+        ));
+    }
+    Ok(Favorite {
+        id: item.id,
+        name,
+        template: item.template.clone(),
+        description: normalize_opt_validated(item.description.as_deref(), true, "收藏命令说明")?,
+        tags: normalize_opt_validated(item.tags.as_deref(), false, "收藏命令标签")?,
+        shell: normalize_opt_validated(item.shell.as_deref(), false, "收藏命令 Shell")?,
+        sort_order: item.sort_order,
+    })
+}
+
 impl FavoritesStore {
     pub fn new(db: Db) -> Self {
         Self { db }
@@ -57,20 +109,13 @@ impl FavoritesStore {
     }
 
     pub fn upsert(&self, item: Favorite) -> AppResult<Favorite> {
-        let name = item.name.trim().to_string();
-        if name.is_empty() {
-            return Err(AppError::InvalidInput("favorite name cannot be empty".to_string()));
-        }
-        if item.template.trim().is_empty() {
-            return Err(AppError::InvalidInput(
-                "favorite template cannot be empty".to_string(),
-            ));
-        }
-        let template = item.template;
-        let description = normalize_opt(item.description);
-        let tags = normalize_opt(item.tags);
-        let shell = normalize_opt(item.shell);
-        let sort_order = item.sort_order;
+        let valid = validate_favorite(&item)?;
+        let name = valid.name;
+        let template = valid.template;
+        let description = valid.description;
+        let tags = valid.tags;
+        let shell = valid.shell;
+        let sort_order = valid.sort_order;
 
         self.db.with_conn(|conn| {
             if let Some(id) = item.id {
@@ -127,12 +172,6 @@ impl FavoritesStore {
             Ok(())
         })
     }
-}
-
-fn normalize_opt(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

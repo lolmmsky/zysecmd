@@ -46,9 +46,9 @@ unset __zysecmd_spec __zysecmd_prefix __zysecmd_suffix __zysecmd_sq_esc __zysecm
 __zysecmd_read_hist1() {
     local __zysecmd_line
     __zysecmd_line=$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null) || return 1
-    if [[ "$__zysecmd_line" =~ ^[[:space:]]*([0-9]+)\*?[[:space:]][[:space:]](.*)$ ]]; then
+    if [[ "$__zysecmd_line" =~ ^[[:space:]]*([0-9]+)(\*|[[:space:]])[[:space:]](.*)$ ]]; then
         __zysecmd_hist_idx="${BASH_REMATCH[1]}"
-        __zysecmd_hist_cmd="${BASH_REMATCH[2]}"
+        __zysecmd_hist_cmd="${BASH_REMATCH[3]}"
         return 0
     fi
     return 1
@@ -89,7 +89,14 @@ __zysecmd_prompt_command() {
             __zysecmd_cwd="$__zysecmd_win_cwd"
         fi
     fi
-    printf '\033]7;file://%s/%s\007' "${HOSTNAME:-}" "${__zysecmd_cwd#/}"
+    local __zysecmd_enc_cwd="${__zysecmd_cwd#/}"
+    if [[ "$__zysecmd_enc_cwd" == *[%[:space:]?#]* ]]; then
+        __zysecmd_enc_cwd="${__zysecmd_enc_cwd//%/%25}"
+        __zysecmd_enc_cwd="${__zysecmd_enc_cwd// /%20}"
+        __zysecmd_enc_cwd="${__zysecmd_enc_cwd//#/%23}"
+        __zysecmd_enc_cwd="${__zysecmd_enc_cwd//\?/%3F}"
+    fi
+    printf '\033]7;file://%s/%s\007' "${HOSTNAME:-}" "$__zysecmd_enc_cwd"
 
     local __zysecmd_start=$'\\[\e]133;A\a\\]'
     local __zysecmd_end=$'\\[\e]133;B\a\\]'
@@ -117,23 +124,35 @@ __zysecmd_debug_trap() {
         __zysecmd_has_run=1
 
         local __zysecmd_emit_cmd=1
+        local __zysecmd_to_emit="$__zysecmd_cmd"
         local __zysecmd_hist_idx="" __zysecmd_hist_cmd=""
         if __zysecmd_read_hist1; then
             if [[ "$__zysecmd_hist_idx" != "$__zysecmd_last_hist_idx" || "$__zysecmd_hist_cmd" != "$__zysecmd_last_hist_cmd" ]]; then
                 if [[ "$__zysecmd_hist_cmd" == [[:space:]]* ]]; then
                     __zysecmd_emit_cmd=0
+                elif [[ -n "$__zysecmd_hist_cmd" ]]; then
+                    __zysecmd_to_emit="$__zysecmd_hist_cmd"
                 fi
             else
-                # Under ignorespace/ignoreboth, leading-space commands do not advance history.
-                # Allow unchanged-index commands matching the last recorded command so ignoredups
-                # does not drop normal repeats (note: " <last>" is indistinguishable under ignoreboth).
-                case ":${HISTCONTROL:-}:" in
-                    *:ignorespace:*|*:ignoreboth:*)
-                        if [[ "$__zysecmd_cmd" != "$__zysecmd_last_hist_cmd" ]]; then
-                            __zysecmd_emit_cmd=0
+                if [[ "$__zysecmd_hist_cmd" == [[:space:]]* ]]; then
+                    __zysecmd_emit_cmd=0
+                else
+                    # Under ignorespace/ignoreboth, leading-space commands do not advance history.
+                    # Allow unchanged-index commands matching the last recorded command so ignoredups
+                    # does not drop normal repeats (note: " <last>" is indistinguishable under ignoreboth).
+                    case ":${HISTCONTROL:-}:" in
+                        *:ignorespace:*|*:ignoreboth:*)
+                            if [[ "$__zysecmd_cmd" != "$__zysecmd_last_hist_cmd" ]]; then
+                                __zysecmd_emit_cmd=0
+                            fi
+                            ;;
+                    esac
+                    if (( __zysecmd_emit_cmd )) && [[ -n "$__zysecmd_hist_cmd" ]]; then
+                        if [[ "$__zysecmd_hist_cmd" == "$__zysecmd_cmd" || "$__zysecmd_hist_cmd" == "$__zysecmd_cmd"[[:space:]\;\&\|]* ]]; then
+                            __zysecmd_to_emit="$__zysecmd_hist_cmd"
                         fi
-                        ;;
-                esac
+                    fi
+                fi
             fi
         else
             case ":${HISTCONTROL:-}:" in
@@ -143,9 +162,9 @@ __zysecmd_debug_trap() {
             esac
         fi
 
-        if (( __zysecmd_emit_cmd )) && [[ -n "$__zysecmd_cmd" ]] && command -v base64 >/dev/null 2>&1; then
+        if (( __zysecmd_emit_cmd )) && [[ -n "$__zysecmd_to_emit" ]] && command -v base64 >/dev/null 2>&1; then
             local __zysecmd_b64
-            __zysecmd_b64=$(printf '%s' "$__zysecmd_cmd" | base64 | tr -d '\r\n')
+            __zysecmd_b64=$(printf '%s' "$__zysecmd_to_emit" | base64 | tr -d '\r\n')
             printf '\033]6973;cmd;%s\007\033]133;C\007' "$__zysecmd_b64"
         else
             printf '\033]133;C\007'

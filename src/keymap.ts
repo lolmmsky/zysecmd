@@ -83,16 +83,32 @@ export function normalizeCombo(e: KeyEventLike): string {
   return formatCombo(e.ctrlKey, e.altKey, e.shiftKey, Boolean(e.metaKey), key);
 }
 
-function normalizeComboString(combo: string): string {
+export function normalizeComboString(combo: string): string {
+  if (combo === ' ') return 'space';
+  const trimmed = combo.trim();
+  if (!trimmed) return '';
+
+  let modSource = trimmed;
+  let forcedKey: string | null = null;
+
+  if (trimmed === '+') {
+    return '+';
+  }
+  if (trimmed.endsWith('++')) {
+    forcedKey = '+';
+    modSource = trimmed.slice(0, -2);
+    if (!modSource) return '';
+  }
+
   let ctrl = false;
   let alt = false;
   let shift = false;
   let meta = false;
-  let key = '';
+  let key = forcedKey ?? '';
 
-  for (const rawPart of combo.split('+')) {
+  for (const rawPart of modSource.split('+')) {
     const part = rawPart === ' ' ? 'space' : rawPart.trim().toLowerCase();
-    if (!part) continue;
+    if (!part) return '';
     if (part === 'ctrl' || part === 'control') {
       ctrl = true;
     } else if (part === 'alt' || part === 'option') {
@@ -102,12 +118,73 @@ function normalizeComboString(combo: string): string {
     } else if (part === 'meta' || part === 'super' || part === 'cmd') {
       meta = true;
     } else {
-      key = part;
+      if (key) return '';
+      key = part === 'plus' ? '+' : part === 'spacebar' ? 'space' : part;
     }
   }
 
   if (!key) return '';
   return formatCombo(ctrl, alt, shift, meta, key);
+}
+
+function buildNormalizedOverrides(overrides: Record<string, string>): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [rawCombo, action] of Object.entries(overrides)) {
+    const norm = normalizeComboString(rawCombo);
+    if (!norm) continue;
+    // If two hand-edited keys normalize to the same combo, never let '' wipe a non-empty action.
+    if (
+      action === '' &&
+      Object.prototype.hasOwnProperty.call(normalized, norm) &&
+      normalized[norm] !== ''
+    ) {
+      continue;
+    }
+    normalized[norm] = action;
+  }
+  return normalized;
+}
+
+export function applyActionOverride(
+  overrides: Record<string, string>,
+  action: string,
+  defaultCombo: string,
+  rawNewCombo: string,
+): { ok: true; keybindings: Record<string, string> } | { ok: false; error: string } {
+  const next = buildNormalizedOverrides(overrides);
+  for (const [combo, act] of Object.entries(next)) {
+    if (act === action) {
+      delete next[combo];
+    }
+  }
+
+  const trimmed = rawNewCombo.trim();
+  if (!trimmed) {
+    if (next[defaultCombo] === '') {
+      delete next[defaultCombo];
+    }
+    return { ok: true, keybindings: next };
+  }
+
+  const normNew = normalizeComboString(rawNewCombo);
+  if (!normNew) {
+    return { ok: false, error: `无效的快捷键格式：${trimmed}` };
+  }
+
+  if (normNew === defaultCombo) {
+    delete next[defaultCombo];
+    return { ok: true, keybindings: next };
+  }
+
+  const defaultOwnedByOther =
+    next[defaultCombo] !== undefined &&
+    next[defaultCombo] !== '' &&
+    next[defaultCombo] !== action;
+  if (!defaultOwnedByOther) {
+    next[defaultCombo] = '';
+  }
+  next[normNew] = action;
+  return { ok: true, keybindings: next };
 }
 
 /**
@@ -125,11 +202,7 @@ export function resolveAction(
   const combo = normalizeCombo(e);
   if (!combo) return null;
 
-  const normalizedOverrides: Record<string, string> = {};
-  for (const [rawCombo, action] of Object.entries(overrides)) {
-    const norm = normalizeComboString(rawCombo);
-    if (norm) normalizedOverrides[norm] = action;
-  }
+  const normalizedOverrides = buildNormalizedOverrides(overrides);
 
   if (Object.prototype.hasOwnProperty.call(normalizedOverrides, combo)) {
     const action = normalizedOverrides[combo];
@@ -161,10 +234,9 @@ export function buildEffectiveShortcuts(
     effectiveCombos.set(combo, action);
   }
 
+  const normalizedOverrides = buildNormalizedOverrides(overrides);
   const overrideActionCombos = new Map<string, string>();
-  for (const [rawCombo, action] of Object.entries(overrides)) {
-    const norm = normalizeComboString(rawCombo);
-    if (!norm) continue;
+  for (const [norm, action] of Object.entries(normalizedOverrides)) {
     if (action === '') {
       effectiveCombos.delete(norm);
     } else {

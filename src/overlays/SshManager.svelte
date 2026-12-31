@@ -55,6 +55,8 @@
   let formNameInputEl = $state<HTMLInputElement | undefined>();
   let destroyed = false;
   let unlistenChanged: (() => void) | null = null;
+  let loadSeq = 0;
+  let savedVersion = 0;
 
   let groupNames = $derived.by(() => {
     const set = new Set<string>();
@@ -63,6 +65,16 @@
       if (g) set.add(g);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
+  });
+
+  $effect(() => {
+    if (
+      selectedGroup !== '__all__' &&
+      selectedGroup !== '__config__' &&
+      !groupNames.includes(selectedGroup)
+    ) {
+      selectedGroup = '__all__';
+    }
   });
 
   function parseQuickTarget(raw: string): { host: string; port: number | null; user: string | null } | null {
@@ -175,19 +187,24 @@
   }
 
   async function loadOverview() {
+    const seq = ++loadSeq;
+    const versionAtStart = savedVersion;
     loading = true;
     errorMsg = null;
     try {
       const next = await sshListAll();
-      if (!destroyed) {
-        overview = next;
+      if (!destroyed && seq === loadSeq) {
+        overview =
+          savedVersion === versionAtStart
+            ? next
+            : { ...next, saved: overview.saved };
       }
     } catch (err) {
-      if (!destroyed) {
+      if (!destroyed && seq === loadSeq) {
         errorMsg = err instanceof Error ? err.message : String(err);
       }
     } finally {
-      if (!destroyed) {
+      if (!destroyed && seq === loadSeq) {
         loading = false;
       }
     }
@@ -257,6 +274,7 @@
     formNotes = `从 ${entry.sourceFile} 导入`;
     formSortOrder = 0;
     formError = null;
+    confirmDeleteId = null;
     mode = 'edit';
     await tick();
     if (!destroyed) formNameInputEl?.focus();
@@ -287,7 +305,7 @@
 
     saving = true;
     try {
-      await sshHostUpsert({
+      const saved = await sshHostUpsert({
         id: formId,
         name,
         host,
@@ -302,8 +320,16 @@
         lastConnectedAt: null,
         sortOrder,
       });
-      await loadOverview();
-      if (!destroyed) await backToList();
+      if (!destroyed) {
+        savedVersion += 1;
+        const idx = overview.saved.findIndex((h) => h.id === saved.id);
+        const nextSaved =
+          idx >= 0
+            ? overview.saved.map((h) => (h.id === saved.id ? saved : h))
+            : [...overview.saved, saved];
+        overview = { ...overview, saved: nextSaved };
+        await backToList();
+      }
     } catch (err) {
       if (!destroyed) {
         formError = err instanceof Error ? err.message : String(err);
@@ -317,13 +343,17 @@
     errorMsg = null;
     try {
       await sshHostDelete(id);
+      if (destroyed) return;
+      savedVersion += 1;
       overview = {
         ...overview,
         saved: overview.saved.filter((h) => h.id !== id),
       };
       confirmDeleteId = null;
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
+      if (!destroyed) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -362,6 +392,7 @@
     void loadOverview();
     void onSshHostsChanged((items) => {
       if (!destroyed) {
+        savedVersion += 1;
         overview = { ...overview, saved: items };
       }
     })

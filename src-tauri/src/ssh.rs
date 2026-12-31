@@ -1,13 +1,17 @@
 use crate::error::{AppError, AppResult};
 use crate::fs_browse::{resolve_safe_local_path_no_unc, validate_safe_local_path};
 use crate::shell::ShellProfile;
-use crate::store::{validate_ssh_token, SshHost, SshHostsStore};
+use crate::store::{
+    validate_ssh_alias, validate_ssh_host_addr, validate_ssh_port_str, validate_ssh_proxy_jump,
+    validate_ssh_user, SshHost, SshHostsStore,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_INCLUDE_DEPTH: usize = 4;
+const MAX_INCLUDE_FILES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +54,7 @@ pub struct SshOverview {
 #[derive(Debug, Default, Clone)]
 struct HostBlock {
     patterns: Vec<String>,
+    scope_patterns: Vec<Vec<String>>,
     host_name: Option<String>,
     user: Option<String>,
     port: Option<u16>,
@@ -58,34 +63,54 @@ struct HostBlock {
     source_file: String,
 }
 
+impl HostBlock {
+    fn has_directives(&self) -> bool {
+        self.host_name.is_some()
+            || self.user.is_some()
+            || self.port.is_some()
+            || self.identity_file.is_some()
+            || self.proxy_jump.is_some()
+    }
+}
+
 #[derive(Debug)]
 enum ConfigItem {
     Block(HostBlock),
-    Include(String),
+    Include {
+        pattern: String,
+        enclosing_patterns: Option<Vec<String>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum SectionState {
+    TopLevel,
+    Host(Vec<String>),
+    Match,
 }
 
 fn is_wildcard_pattern(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?') || pattern.starts_with('!')
 }
 
-fn glob_match_simple(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
+fn glob_match_simple(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;
 
     while ti < t.len() {
         let eq = pi < p.len()
-            && if cfg!(windows) {
+            && if case_insensitive {
                 p[pi].eq_ignore_ascii_case(&t[ti])
             } else {
                 p[pi] == t[ti]
             };
-        if pi < p.len() && (p[pi] == b'?' || eq) {
+        if pi < p.len() && (p[pi] == '?' || eq) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        } else if pi < p.len() && p[pi] == '*' {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
@@ -97,7 +122,7 @@ fn glob_match_simple(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
@@ -162,8 +187,30 @@ fn split_pattern_tokens(raw: &str) -> Vec<String> {
 }
 
 fn parse_raw_ssh_config(content: &str, source_file: &str) -> Vec<ConfigItem> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut items = Vec::new();
-    let mut current: Option<HostBlock> = None;
+    let mut section = SectionState::TopLevel;
+    let mut current: Option<HostBlock> = Some(HostBlock {
+        patterns: vec!["*".to_string()],
+        source_file: source_file.to_string(),
+        ..HostBlock::default()
+    });
+
+    let flush_current = |items: &mut Vec<ConfigItem>, cur: &mut Option<HostBlock>, sec: &SectionState| {
+        if let Some(block) = cur.take() {
+            match sec {
+                SectionState::TopLevel => {
+                    if block.has_directives() {
+                        items.push(ConfigItem::Block(block));
+                    }
+                }
+                SectionState::Host(_) => {
+                    items.push(ConfigItem::Block(block));
+                }
+                SectionState::Match => {}
+            }
+        }
+    };
 
     for line in content.lines() {
         let Some((key, value)) = parse_directive_line(line) else {
@@ -171,34 +218,57 @@ fn parse_raw_ssh_config(content: &str, source_file: &str) -> Vec<ConfigItem> {
         };
 
         if key == "include" {
-            if let Some(block) = current.take() {
-                items.push(ConfigItem::Block(block));
+            if matches!(section, SectionState::Match) {
+                continue;
             }
+            let enclosing = match &section {
+                SectionState::TopLevel => None,
+                SectionState::Host(pats) => Some(pats.clone()),
+                SectionState::Match => unreachable!(),
+            };
+            flush_current(&mut items, &mut current, &section);
             for pattern in split_pattern_tokens(&value) {
-                items.push(ConfigItem::Include(pattern));
+                items.push(ConfigItem::Include {
+                    pattern,
+                    enclosing_patterns: enclosing.clone(),
+                });
             }
+            // Resume current scope after Include so subsequent directives are preserved.
+            current = match &section {
+                SectionState::TopLevel => Some(HostBlock {
+                    patterns: vec!["*".to_string()],
+                    source_file: source_file.to_string(),
+                    ..HostBlock::default()
+                }),
+                SectionState::Host(pats) => Some(HostBlock {
+                    patterns: pats.clone(),
+                    source_file: source_file.to_string(),
+                    ..HostBlock::default()
+                }),
+                SectionState::Match => None,
+            };
             continue;
         }
 
         if key == "host" {
-            if let Some(block) = current.take() {
-                items.push(ConfigItem::Block(block));
-            }
+            flush_current(&mut items, &mut current, &section);
             let patterns = split_pattern_tokens(&value);
             if !patterns.is_empty() {
+                section = SectionState::Host(patterns.clone());
                 current = Some(HostBlock {
                     patterns,
                     source_file: source_file.to_string(),
                     ..HostBlock::default()
                 });
+            } else {
+                section = SectionState::Match;
             }
             continue;
         }
 
         if key == "match" {
-            if let Some(block) = current.take() {
-                items.push(ConfigItem::Block(block));
-            }
+            flush_current(&mut items, &mut current, &section);
+            section = SectionState::Match;
             continue;
         }
 
@@ -241,25 +311,33 @@ fn parse_raw_ssh_config(content: &str, source_file: &str) -> Vec<ConfigItem> {
         }
     }
 
-    if let Some(block) = current.take() {
-        items.push(ConfigItem::Block(block));
-    }
+    flush_current(&mut items, &mut current, &section);
 
     items
 }
 
-fn block_matches_alias(block: &HostBlock, alias: &str) -> bool {
+fn patterns_match_alias(patterns: &[String], alias: &str) -> bool {
     let mut positive_match = false;
-    for pattern in &block.patterns {
+    for pattern in patterns {
         if let Some(neg) = pattern.strip_prefix('!') {
-            if !neg.is_empty() && glob_match_simple(neg, alias) {
+            if !neg.is_empty() && glob_match_simple(neg, alias, false) {
                 return false;
             }
-        } else if glob_match_simple(pattern, alias) {
+        } else if glob_match_simple(pattern, alias, false) {
             positive_match = true;
         }
     }
     positive_match
+}
+
+fn block_matches_alias(block: &HostBlock, alias: &str) -> bool {
+    if !patterns_match_alias(&block.patterns, alias) {
+        return false;
+    }
+    block
+        .scope_patterns
+        .iter()
+        .all(|scope| patterns_match_alias(scope, alias))
 }
 
 fn finalize_entries(blocks: &[HostBlock]) -> Vec<SshConfigEntry> {
@@ -272,6 +350,13 @@ fn finalize_entries(blocks: &[HostBlock]) -> Vec<SshConfigEntry> {
                 continue;
             }
             if pattern.chars().any(char::is_whitespace) || pattern.starts_with('-') {
+                continue;
+            }
+            if !block
+                .scope_patterns
+                .iter()
+                .all(|scope| patterns_match_alias(scope, pattern))
+            {
                 continue;
             }
             if !primary_source.contains_key(pattern) {
@@ -331,7 +416,7 @@ pub fn parse_ssh_config_str(content: &str, source_file: &str) -> Vec<SshConfigEn
         .into_iter()
         .filter_map(|item| match item {
             ConfigItem::Block(b) => Some(b),
-            ConfigItem::Include(_) => None,
+            ConfigItem::Include { .. } => None,
         })
         .collect();
     finalize_entries(&blocks)
@@ -359,53 +444,116 @@ fn expand_include_paths(
         }
     };
 
-    let Some(file_name) = expanded.file_name().and_then(|n| n.to_str()) else {
-        return Vec::new();
-    };
-    if !file_name.contains('*') && !file_name.contains('?') {
-        if let Some(safe_file) = resolve_safe_local_path_no_unc(&expanded, 8) {
-            if safe_file.is_file() {
-                return vec![safe_file];
+    let mut base = PathBuf::new();
+    let mut segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in expanded.components() {
+        match comp {
+            std::path::Component::Prefix(p) => base.push(p.as_os_str()),
+            std::path::Component::RootDir => {
+                base.push(comp.as_os_str());
+                has_root = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    segments.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    segments.push(comp.as_os_str().to_os_string());
+                }
+            }
+            std::path::Component::Normal(part) => {
+                segments.push(part.to_os_string());
+                normal_depth += 1;
             }
         }
+    }
+    if segments.is_empty() {
         return Vec::new();
     }
 
-    let Some(parent) = expanded.parent().and_then(|p| resolve_safe_local_path_no_unc(p, 8)) else {
+    let Some(safe_base) = resolve_safe_local_path_no_unc(&base, 8) else {
         return Vec::new();
     };
-    let Ok(read_dir) = fs::read_dir(&parent) else {
-        return Vec::new();
-    };
-    let mut matches = Vec::new();
-    for entry in read_dir.flatten() {
-        let Some(safe_path) = resolve_safe_local_path_no_unc(&entry.path(), 8) else {
-            continue;
+    let mut candidates = vec![safe_base];
+    let last_idx = segments.len() - 1;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx == last_idx;
+        let Some(seg_str) = seg.to_str() else {
+            return Vec::new();
         };
-        if !safe_path.is_file() {
-            continue;
+        let is_glob = seg_str.contains('*') || seg_str.contains('?');
+        let mut next_candidates = Vec::new();
+
+        for dir in &candidates {
+            if !is_glob {
+                let candidate = dir.join(seg);
+                let Some(safe_cand) = resolve_safe_local_path_no_unc(&candidate, 8) else {
+                    continue;
+                };
+                if (is_last && safe_cand.is_file()) || (!is_last && safe_cand.is_dir()) {
+                    next_candidates.push(safe_cand);
+                }
+            } else {
+                let Ok(read_dir) = fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut entries: Vec<_> = read_dir.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    if !glob_match_simple(seg_str, name_str, cfg!(windows)) {
+                        continue;
+                    }
+                    let Some(safe_path) = resolve_safe_local_path_no_unc(&entry.path(), 8) else {
+                        continue;
+                    };
+                    if (is_last && safe_path.is_file()) || (!is_last && safe_path.is_dir()) {
+                        next_candidates.push(safe_path);
+                        if next_candidates.len() >= MAX_INCLUDE_FILES {
+                            break;
+                        }
+                    }
+                }
+            }
+            if next_candidates.len() >= MAX_INCLUDE_FILES {
+                break;
+            }
         }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if glob_match_simple(file_name, name_str) {
-            matches.push(safe_path);
+
+        candidates = next_candidates;
+        if candidates.is_empty() {
+            return Vec::new();
         }
     }
-    matches.sort();
-    matches
+
+    candidates.sort();
+    candidates.dedup();
+    candidates.truncate(MAX_INCLUDE_FILES);
+    candidates
+}
+
+struct IncludeWalkCtx<'a> {
+    ssh_dir: &'a Path,
+    home_dir: Option<&'a Path>,
+    active_stack: HashSet<PathBuf>,
+    remaining_files: usize,
+    out_blocks: Vec<HostBlock>,
 }
 
 fn collect_config_blocks(
     file_path: &Path,
-    ssh_dir: &Path,
-    home_dir: Option<&Path>,
     depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    out_blocks: &mut Vec<HostBlock>,
+    enclosing_scopes: &[Vec<String>],
+    ctx: &mut IncludeWalkCtx<'_>,
 ) {
-    if depth > MAX_INCLUDE_DEPTH {
+    if depth > MAX_INCLUDE_DEPTH || ctx.remaining_files == 0 {
         return;
     }
     let Some(safe_file) = resolve_safe_local_path_no_unc(file_path, 8) else {
@@ -418,36 +566,45 @@ fn collect_config_blocks(
         Ok(c) => c,
         Err(_) => return,
     };
-    if !visited.insert(canonical) {
+    if !ctx.active_stack.insert(canonical.clone()) {
         return;
     }
-    let Ok(content) = fs::read_to_string(&safe_file) else {
-        return;
-    };
+    ctx.remaining_files = ctx.remaining_files.saturating_sub(1);
 
-    let source_label = file_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path_str.to_string());
-    let items = parse_raw_ssh_config(&content, &source_label);
+    if let Ok(content) = fs::read_to_string(&safe_file) {
+        let source_label = file_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.to_string());
+        let items = parse_raw_ssh_config(&content, &source_label);
 
-    for item in items {
-        match item {
-            ConfigItem::Block(block) => out_blocks.push(block),
-            ConfigItem::Include(include) => {
-                for inc_path in expand_include_paths(&include, ssh_dir, home_dir) {
-                    collect_config_blocks(
-                        &inc_path,
-                        ssh_dir,
-                        home_dir,
-                        depth + 1,
-                        visited,
-                        out_blocks,
-                    );
+        for item in items {
+            match item {
+                ConfigItem::Block(mut block) => {
+                    if !enclosing_scopes.is_empty() {
+                        let mut merged = enclosing_scopes.to_vec();
+                        merged.extend(block.scope_patterns);
+                        block.scope_patterns = merged;
+                    }
+                    ctx.out_blocks.push(block);
+                }
+                ConfigItem::Include {
+                    pattern,
+                    enclosing_patterns,
+                } => {
+                    let mut next_scopes = enclosing_scopes.to_vec();
+                    if let Some(pats) = enclosing_patterns {
+                        next_scopes.push(pats);
+                    }
+                    for inc_path in expand_include_paths(&pattern, ctx.ssh_dir, ctx.home_dir) {
+                        collect_config_blocks(&inc_path, depth + 1, &next_scopes, ctx);
+                    }
                 }
             }
         }
     }
+
+    ctx.active_stack.remove(&canonical);
 }
 
 pub fn load_ssh_config_from_dir(ssh_dir: &Path) -> Vec<SshConfigEntry> {
@@ -455,11 +612,15 @@ pub fn load_ssh_config_from_dir(ssh_dir: &Path) -> Vec<SshConfigEntry> {
     if !config_file.is_file() {
         return Vec::new();
     }
-    let home_dir = ssh_dir.parent();
-    let mut visited = HashSet::new();
-    let mut blocks = Vec::new();
-    collect_config_blocks(&config_file, ssh_dir, home_dir, 0, &mut visited, &mut blocks);
-    finalize_entries(&blocks)
+    let mut ctx = IncludeWalkCtx {
+        ssh_dir,
+        home_dir: ssh_dir.parent(),
+        active_stack: HashSet::new(),
+        remaining_files: MAX_INCLUDE_FILES,
+        out_blocks: Vec::new(),
+    };
+    collect_config_blocks(&config_file, 0, &[], &mut ctx);
+    finalize_entries(&ctx.out_blocks)
 }
 
 pub fn default_ssh_dir() -> Option<PathBuf> {
@@ -623,6 +784,9 @@ fn extract_ssh_option_key(spec: &str) -> &str {
 }
 
 fn validate_ssh_option_spec(spec: &str) -> AppResult<()> {
+    if spec.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AppError::InvalidInput("附加参数 -o 包含非法控制字符".to_string()));
+    }
     let key = extract_ssh_option_key(spec).to_ascii_lowercase();
     if key.is_empty() || !ALLOWED_SSH_OPTIONS.contains(&key.as_str()) {
         return Err(AppError::InvalidInput(format!(
@@ -632,11 +796,168 @@ fn validate_ssh_option_spec(spec: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn validate_bind_address(addr: &str, label: &str) -> AppResult<()> {
+    if addr.is_empty() || addr == "*" {
+        return Ok(());
+    }
+    validate_ssh_host_addr(addr, label)?;
+    Ok(())
+}
+
+fn split_colon_tokens_bracket_aware(spec: &str) -> AppResult<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_brackets = false;
+    for ch in spec.chars() {
+        match ch {
+            '[' if !in_brackets && cur.is_empty() => {
+                in_brackets = true;
+                cur.push(ch);
+            }
+            ']' if in_brackets => {
+                in_brackets = false;
+                cur.push(ch);
+            }
+            ':' if !in_brackets => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if in_brackets {
+        return Err(AppError::InvalidInput(format!("转发规则括号未闭合：{spec}")));
+    }
+    parts.push(cur);
+    Ok(parts)
+}
+
+fn validate_ssh_dynamic_forward(spec: &str) -> AppResult<()> {
+    if spec.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || spec.chars().any(char::is_whitespace)
+        || spec.contains('%')
+    {
+        return Err(AppError::InvalidInput(format!("无效的 -D 转发参数：{spec}")));
+    }
+    let parts = split_colon_tokens_bracket_aware(spec)?;
+    match parts.as_slice() {
+        [port] => {
+            validate_ssh_port_str(port, "-D 端口")?;
+            Ok(())
+        }
+        [bind_addr, port] => {
+            validate_bind_address(bind_addr, "-D 绑定地址")?;
+            validate_ssh_port_str(port, "-D 端口")?;
+            Ok(())
+        }
+        _ => Err(AppError::InvalidInput(format!("无效的 -D 转发参数：{spec}"))),
+    }
+}
+
+fn validate_ssh_tcp_forward(spec: &str, allow_zero_bind_port: bool) -> AppResult<()> {
+    if spec.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || spec.chars().any(char::is_whitespace)
+        || spec.contains('%')
+        || spec.contains('/')
+        || spec.contains('\\')
+    {
+        return Err(AppError::InvalidInput(format!("无效的端口转发参数：{spec}")));
+    }
+    let parts = split_colon_tokens_bracket_aware(spec)?;
+    let (bind_addr, bind_port, host, host_port) = match parts.as_slice() {
+        [bp, h, hp] => (None, bp.as_str(), h.as_str(), hp.as_str()),
+        [ba, bp, h, hp] => (Some(ba.as_str()), bp.as_str(), h.as_str(), hp.as_str()),
+        _ => {
+            return Err(AppError::InvalidInput(format!(
+                "无效的端口转发参数（仅支持 TCP 转发）：{spec}"
+            )));
+        }
+    };
+    if let Some(ba) = bind_addr {
+        validate_bind_address(ba, "转发绑定地址")?;
+    }
+    if allow_zero_bind_port && bind_port == "0" {
+        // Remote forward `-R 0:host:port` requests dynamic port allocation.
+    } else {
+        validate_ssh_port_str(bind_port, "转发源端口")?;
+    }
+    validate_ssh_host_addr(host, "转发目标主机")?;
+    validate_ssh_port_str(host_port, "转发目标端口")?;
+    Ok(())
+}
+
+fn validate_ssh_stdio_forward(spec: &str) -> AppResult<()> {
+    if spec.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || spec.chars().any(char::is_whitespace)
+        || spec.contains('%')
+    {
+        return Err(AppError::InvalidInput(format!("无效的 -W 转发参数：{spec}")));
+    }
+    let parts = split_colon_tokens_bracket_aware(spec)?;
+    match parts.as_slice() {
+        [host, port] => {
+            validate_ssh_host_addr(host, "-W 目标主机")?;
+            validate_ssh_port_str(port, "-W 目标端口")?;
+            Ok(())
+        }
+        _ => Err(AppError::InvalidInput(format!("无效的 -W 转发参数：{spec}"))),
+    }
+}
+
+fn validate_ssh_algo_list(spec: &str, label: &str) -> AppResult<()> {
+    if spec.is_empty()
+        || spec.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || spec.chars().any(char::is_whitespace)
+        || spec.contains('%')
+    {
+        return Err(AppError::InvalidInput(format!("无效的 {label} 参数：{spec}")));
+    }
+    for token in spec.split(',') {
+        if token.is_empty()
+            || token.starts_with('-')
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-'))
+        {
+            return Err(AppError::InvalidInput(format!("无效的 {label} 参数：{spec}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ssh_escape_char(spec: &str) -> AppResult<()> {
+    if spec == "none" {
+        return Ok(());
+    }
+    let bytes = spec.as_bytes();
+    if bytes.len() == 1 && (0x21..=0x7e).contains(&bytes[0]) {
+        return Ok(());
+    }
+    if bytes.len() == 2 && bytes[0] == b'^' && (0x21..=0x7e).contains(&bytes[1]) {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(format!("无效的 -e 转义字符：{spec}")))
+}
+
+fn validate_ssh_tunnel_arg(spec: &str) -> AppResult<()> {
+    let valid_tun = |s: &str| {
+        s == "any"
+            || (!s.is_empty()
+                && s.len() <= 3
+                && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        [local] if valid_tun(local) => Ok(()),
+        [local, remote] if valid_tun(local) && valid_tun(remote) => Ok(()),
+        _ => Err(AppError::InvalidInput(format!("无效的 -w 隧道参数：{spec}"))),
+    }
+}
+
 /// `getopt`-aware validator for user-provided SSH `extra_args`:
 /// - Walks bundled short flags character-by-character (blocks `-voProxyCommand=...`, `-4o...`, `-vF...`).
 /// - Tracks option-argument consumption so `-l -- -oProxyCommand=...` cannot prematurely end validation.
 /// - Blocks `--`, positional arguments, `-F`, `-I`, `-E`, `-S`, and any `-o` key outside `ALLOWED_SSH_OPTIONS`.
-/// - Validates `-i` via `validate_safe_local_path` and `-J` via `validate_ssh_token`.
+/// - Strictly validates every flag in `SAFE_SHORT_FLAGS_WITH_ARG` with no catch-all branch.
 fn validate_ssh_extra_args(args: &[String]) -> AppResult<()> {
     let mut i = 0;
     while i < args.len() {
@@ -687,9 +1008,45 @@ fn validate_ssh_extra_args(args: &[String]) -> AppResult<()> {
                     validate_safe_local_path(&value)?;
                 }
                 'J' => {
-                    validate_ssh_token(&value, "跳板机")?;
+                    validate_ssh_proxy_jump(&value, "跳板机")?;
                 }
-                _ => {}
+                'l' => {
+                    validate_ssh_user(&value, "用户名")?;
+                }
+                'p' => {
+                    validate_ssh_port_str(&value, "端口")?;
+                }
+                'D' => validate_ssh_dynamic_forward(&value)?,
+                'L' => validate_ssh_tcp_forward(&value, false)?,
+                'R' => validate_ssh_tcp_forward(&value, true)?,
+                'W' => validate_ssh_stdio_forward(&value)?,
+                'b' | 'B' => {
+                    validate_ssh_host_addr(&value, "绑定地址/网卡")?;
+                }
+                'c' | 'm' => validate_ssh_algo_list(&value, &format!("-{flag}"))?,
+                'e' => validate_ssh_escape_char(&value)?,
+                'O' => {
+                    if !matches!(value.as_str(), "check" | "forward" | "cancel" | "exit" | "stop") {
+                        return Err(AppError::InvalidInput(format!(
+                            "无效的 -O 控制命令：{value}"
+                        )));
+                    }
+                }
+                'Q' => {
+                    if value.is_empty()
+                        || !value
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+                    {
+                        return Err(AppError::InvalidInput(format!("无效的 -Q 查询项：{value}")));
+                    }
+                }
+                'w' => validate_ssh_tunnel_arg(&value)?,
+                _ => {
+                    return Err(AppError::InvalidInput(format!(
+                        "附加参数不允许使用选项：-{flag}"
+                    )));
+                }
             }
             break;
         }
@@ -713,21 +1070,20 @@ pub fn build_ssh_launch_profile(
             let record = store
                 .get(*id)?
                 .ok_or_else(|| AppError::NotFound(format!("找不到 SSH 主机记录: {id}")))?;
-            let host = validate_ssh_token(&record.host, "主机地址")?;
+            let host = validate_ssh_host_addr(&record.host, "主机地址")?;
             if record.port == 0 {
                 return Err(AppError::InvalidInput("端口必须在 1–65535 之间".to_string()));
             }
-            if record.port != 22 {
-                args.push("-p".to_string());
-                args.push(record.port.to_string());
-            }
+            // Always pass explicit -p (including 22) so ~/.ssh/config Port cannot override it.
+            args.push("-p".to_string());
+            args.push(record.port.to_string());
             if let Some(ref key_path) = record.identity_file {
                 let safe_key = validate_safe_local_path(key_path)?;
                 args.push("-i".to_string());
                 args.push(safe_key.to_string());
             }
             if let Some(ref jump) = record.proxy_jump {
-                let safe_jump = validate_ssh_token(jump, "跳板机")?;
+                let safe_jump = validate_ssh_proxy_jump(jump, "跳板机")?;
                 args.push("-J".to_string());
                 args.push(safe_jump);
             }
@@ -735,7 +1091,7 @@ pub fn build_ssh_launch_profile(
                 args.extend(split_extra_args(extra)?);
             }
             let destination = if let Some(ref user) = record.user {
-                let safe_user = validate_ssh_token(user, "用户名")?;
+                let safe_user = validate_ssh_user(user, "用户名")?;
                 format!("{safe_user}@{host}")
             } else {
                 host
@@ -746,24 +1102,22 @@ pub fn build_ssh_launch_profile(
             saved_id = record.id;
         }
         SshConnectTarget::ConfigAlias { alias } => {
-            let safe_alias = validate_ssh_token(alias, "SSH 别名")?;
+            let safe_alias = validate_ssh_alias(alias, "SSH 别名")?;
             args.push("--".to_string());
             args.push(safe_alias.clone());
             display_name = format!("ssh:{safe_alias}");
         }
         SshConnectTarget::Quick { host, port, user } => {
-            let safe_host = validate_ssh_token(host, "主机地址")?;
+            let safe_host = validate_ssh_host_addr(host, "主机地址")?;
             if let Some(p) = port {
                 if *p == 0 {
                     return Err(AppError::InvalidInput("端口必须在 1–65535 之间".to_string()));
                 }
-                if *p != 22 {
-                    args.push("-p".to_string());
-                    args.push(p.to_string());
-                }
+                args.push("-p".to_string());
+                args.push(p.to_string());
             }
             let destination = if let Some(u) = user.as_deref().filter(|s| !s.trim().is_empty()) {
-                let safe_user = validate_ssh_token(u, "用户名")?;
+                let safe_user = validate_ssh_user(u, "用户名")?;
                 format!("{safe_user}@{safe_host}")
             } else {
                 safe_host.clone()
@@ -897,6 +1251,47 @@ Host *
     }
 
     #[test]
+    fn load_ssh_config_handles_include_in_host_top_level_dag_and_bom() {
+        let root = TempDir::new("zysecmd-ssh-adv");
+        let ssh_dir = root.path.join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+
+        fs::write(
+            ssh_dir.join("shared.conf"),
+            "Port 2222\nUser shared_user\n",
+        )
+        .unwrap();
+        fs::write(
+            ssh_dir.join("config"),
+            "\u{feff}IdentityFile ~/.ssh/global_key\n\n\
+             Host prod\n  HostName 10.0.0.1\n  Include shared.conf\n  ProxyJump bastion\n\n\
+             Host staging\n  HostName 10.0.0.2\n  Include shared.conf\n\n\
+             Host other\n  HostName 10.0.0.3\n",
+        )
+        .unwrap();
+
+        let entries = load_ssh_config_from_dir(&ssh_dir);
+        let find = |alias: &str| entries.iter().find(|e| e.alias == alias).unwrap();
+
+        let prod = find("prod");
+        assert_eq!(prod.host_name.as_deref(), Some("10.0.0.1"));
+        assert_eq!(prod.port, Some(2222));
+        assert_eq!(prod.user.as_deref(), Some("shared_user"));
+        assert_eq!(prod.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(prod.identity_file.as_deref(), Some("~/.ssh/global_key"));
+
+        let staging = find("staging");
+        assert_eq!(staging.port, Some(2222));
+        assert_eq!(staging.user.as_deref(), Some("shared_user"));
+        assert_eq!(staging.identity_file.as_deref(), Some("~/.ssh/global_key"));
+
+        let other = find("other");
+        assert_eq!(other.port, None);
+        assert_eq!(other.user, None);
+        assert_eq!(other.identity_file.as_deref(), Some("~/.ssh/global_key"));
+    }
+
+    #[test]
     fn split_extra_args_handles_quotes_and_rejects_unclosed_or_control_chars() {
         assert_eq!(
             split_extra_args(r#"-A -L 8080:127.0.0.1:80 -o "ServerAliveInterval=30" -i 'C:\my key'"#).unwrap(),
@@ -927,6 +1322,55 @@ Host *
         assert!(split_extra_args("extra-positional-host").is_err());
         assert!(split_extra_args("-- -oProxyCommand=calc").is_err());
         assert!(split_extra_args("-L 8080:127.0.0.1:80 -A -o ServerAliveInterval=30").is_ok());
+
+        // Regression (#1): RCE payloads via -J / -l / -p / -L / -R / -D / -W
+        for bad in [
+            r#"-J %r -l "127.0.0.1 -oProxyCommand=calc.exe""#,
+            "-J good,-oProxyCommand=calc",
+            "-J u@-oProxyCommand=calc",
+            "-J %h",
+            r#"-l "user -oProxyCommand=calc""#,
+            r#"-p "22 -oProxyCommand=calc""#,
+            "-p 0",
+            "-W %h:%p",
+            r#"-L "8080:127.0.0.1:80 -oProxyCommand=calc""#,
+            "-L /tmp/sock:127.0.0.1:80",
+            "-L 0:127.0.0.1:80",
+            "-D bad",
+            "-D 0",
+            "-w invalid:tun",
+            "-O unknown",
+            "-e ab",
+            "-c aes;calc",
+        ] {
+            assert!(
+                split_extra_args(bad).is_err(),
+                "expected extra_args to be rejected: {bad}"
+            );
+        }
+
+        for good in [
+            "-J alice@jump1:2222,bob@[2001:db8::1]:22",
+            "-L 127.0.0.1:8080:10.0.0.1:80",
+            "-L [::1]:8080:[::1]:80",
+            "-R 0:127.0.0.1:3000",
+            "-D 1080",
+            "-D 127.0.0.1:1080",
+            "-W 10.0.0.1:22",
+            "-l deploy",
+            "-p 2222",
+            "-c aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
+            "-e ^A",
+            "-e none",
+            "-O check",
+            "-Q cipher",
+            "-w any:0",
+        ] {
+            assert!(
+                split_extra_args(good).is_ok(),
+                "expected extra_args to be accepted: {good}"
+            );
+        }
     }
 
     #[test]
@@ -1018,5 +1462,76 @@ Host *
             ssh_bin,
         )
         .is_err());
+
+        // Regression (#20): explicit port 22 must emit -p 22; None omits -p.
+        let saved_22 = store
+            .upsert(SshHost {
+                id: None,
+                name: "DefaultPort".to_string(),
+                host: "default.example.com".to_string(),
+                port: 22,
+                user: None,
+                identity_file: None,
+                proxy_jump: None,
+                extra_args: None,
+                group_name: None,
+                tags: None,
+                notes: None,
+                last_connected_at: None,
+                sort_order: 0,
+            })
+            .unwrap();
+        let (saved_22_prof, _) = build_ssh_launch_profile(
+            &SshConnectTarget::Saved {
+                id: saved_22.id.unwrap(),
+            },
+            &store,
+            ssh_bin,
+        )
+        .unwrap();
+        assert_eq!(saved_22_prof.args, vec!["-p", "22", "--", "default.example.com"]);
+
+        let (quick_22_prof, _) = build_ssh_launch_profile(
+            &SshConnectTarget::Quick {
+                host: "10.0.0.2".to_string(),
+                port: Some(22),
+                user: None,
+            },
+            &store,
+            ssh_bin,
+        )
+        .unwrap();
+        assert_eq!(quick_22_prof.args, vec!["-p", "22", "--", "10.0.0.2"]);
+
+        let (quick_none_prof, _) = build_ssh_launch_profile(
+            &SshConnectTarget::Quick {
+                host: "10.0.0.2".to_string(),
+                port: None,
+                user: None,
+            },
+            &store,
+            ssh_bin,
+        )
+        .unwrap();
+        assert_eq!(quick_none_prof.args, vec!["--", "10.0.0.2"]);
+
+        // Regression (#21): Host patterns are case-sensitive and '?' matches Unicode chars.
+        assert!(!glob_match_simple("Prod", "prod", false));
+        assert!(glob_match_simple("host-?", "host-中", false));
+        assert!(!glob_match_simple("host-?", "host-中文", false));
+
+        // Regression (#34): intermediate directory globbing in Include.
+        let root = TempDir::new("zysecmd-ssh-glob");
+        let ssh_dir = root.path.join(".ssh");
+        let sub_a = ssh_dir.join("conf.d").join("team-a");
+        let sub_b = ssh_dir.join("conf.d").join("team-b");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::write(sub_a.join("config"), "Host box-a\n  HostName 10.1.0.1\n").unwrap();
+        fs::write(sub_b.join("config"), "Host box-b\n  HostName 10.1.0.2\n").unwrap();
+        fs::write(ssh_dir.join("config"), "Include conf.d/*/config\n").unwrap();
+        let glob_entries = load_ssh_config_from_dir(&ssh_dir);
+        let aliases: Vec<&str> = glob_entries.iter().map(|e| e.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["box-a", "box-b"]);
     }
 }

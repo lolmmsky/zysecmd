@@ -254,4 +254,21 @@ ${entries}
     expect(sanitized.brightBlack).toBe(BUILTIN_THEMES['zyse-dark'].brightBlack);
     expect(sanitized.selectionBackground).toMatch(/^rgba\(/);
   });
+
+  it('supports scientific-notation iTerm RGB values and optional cursorColor in WT/iTerm', () => {
+    const wtNoCursor = { ...SAMPLE_WT_THEME } as Partial<typeof SAMPLE_WT_THEME>;
+    delete wtNoCursor.cursorColor;
+    const wtParsed = importWindowsTerminalTheme(JSON.stringify(wtNoCursor));
+    expect(wtParsed.cursor).toBe(wtParsed.foreground);
+
+    const sciEntries = [
+      `<key>Background Color</key><dict><key>Red Component</key><real>5.9604644775390625e-08</real><key>Green Component</key><real>0</real><key>Blue Component</key><real>1e-2</real></dict>`,
+      `<key>Foreground Color</key><dict><key>Red Component</key><real>1e0</real><key>Green Component</key><real>1.0</real><key>Blue Component</key><real>1</real></dict>`,
+      ...Array.from({ length: 16 }, (_, i) => makeItermDict(`Ansi ${i} Color`, 0.5, 0.5, 0.5)),
+    ].join('\n');
+    const itermParsed = importItermColors(`<plist><dict>${sciEntries}</dict></plist>`, 'Sci');
+    expect(itermParsed.background).toBe('#000003');
+    expect(itermParsed.foreground).toBe('#FFFFFF');
+    expect(itermParsed.cursor).toBe('#FFFFFF');
+  });
 });

@@ -113,7 +113,7 @@ impl HistoryStore {
         let is_fail = i64::from(matches!(exit_code, Some(c) if c != 0));
 
         self.db.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| AppError::Db(e.to_string()))?;
+            let tx = crate::store::db::immediate_transaction(conn)?;
             tx.execute(
                 "INSERT INTO command_runs (command, cwd, shell, exit_code, started_at, duration_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -240,7 +240,7 @@ impl HistoryStore {
 
     pub fn delete(&self, command: &str) -> AppResult<()> {
         self.db.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| AppError::Db(e.to_string()))?;
+            let tx = crate::store::db::immediate_transaction(conn)?;
             tx.execute("DELETE FROM commands WHERE command = ?1", [command])
                 .map_err(|e| AppError::Db(e.to_string()))?;
             tx.execute("DELETE FROM command_runs WHERE command = ?1", [command])
@@ -252,7 +252,7 @@ impl HistoryStore {
 
     pub fn clear(&self) -> AppResult<()> {
         self.db.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| AppError::Db(e.to_string()))?;
+            let tx = crate::store::db::immediate_transaction(conn)?;
             tx.execute("DELETE FROM commands", [])
                 .map_err(|e| AppError::Db(e.to_string()))?;
             tx.execute("DELETE FROM command_runs", [])

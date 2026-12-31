@@ -66,7 +66,7 @@ export function windowsPathToWsl(path: string): string | null {
 
 /** Mirrors Rust's `store::db::normalize_path_key` for case/slash-insensitive path matching. */
 export function normalizePathKey(path: string): string {
-  let s = path.trim().replace(/\\/g, '/');
+  let s = path.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
   while (s.endsWith('/')) {
     const isPosixRoot = s.length === 1;
     const isWinDriveRoot = s.length === 3 && /^[a-zA-Z]:$/.test(s.slice(0, 2));
@@ -75,7 +75,10 @@ export function normalizePathKey(path: string): string {
     }
     s = s.slice(0, -1);
   }
-  return s.toLowerCase();
+  if (s.length === 2 && /^[a-zA-Z]:$/.test(s)) {
+    s = `${s}/`;
+  }
+  return /^[a-zA-Z]:\//.test(s) ? s.toLowerCase() : s;
 }
 
 function stripAsciiControlChars(input: string): string {

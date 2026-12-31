@@ -1,5 +1,7 @@
 use crate::error::{AppError, AppResult};
 use serde::Serialize;
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -117,14 +119,26 @@ fn validate_home_dir(home_dir: Option<&Path>) -> AppResult<PathBuf> {
     Ok(PathBuf::from(safe))
 }
 
+/// Strips `\\?\` ONLY when immediately followed by a Windows drive prefix (`X:`).
+/// Rejects `\\?\UNC\...`, `\??\...`, `\\?\Volume{...}`, and other device namespaces.
+pub fn strip_safe_verbatim_drive(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if has_windows_drive_prefix(rest) {
+            Some(rest)
+        } else {
+            None
+        }
+    } else {
+        Some(s)
+    }
+}
+
 fn is_safe_link_target(target: &Path) -> bool {
     let Some(target_str) = target.to_str() else {
         return false;
     };
-    let check_str = match target_str.strip_prefix(r"\\?\") {
-        Some(rest) if has_windows_drive_prefix(rest) => rest,
-        Some(_) => return false,
-        None => target_str,
+    let Some(check_str) = strip_safe_verbatim_drive(target_str) else {
+        return false;
     };
     validate_safe_local_path(check_str).is_ok()
 }
@@ -272,9 +286,10 @@ pub fn resolve_existing_dir_with_home(
     };
 
     let normalized = normalize_lexical(&candidate);
-    let display = format_display_path(&normalized);
+    let resolved = resolve_safe_local_path_no_unc_result(&normalized, 8)?;
+    let display = format_display_path(&resolved);
 
-    match fs::metadata(&normalized) {
+    match fs::metadata(&resolved) {
         Ok(meta) if meta.is_dir() => Ok(display),
         Ok(_) => Err(AppError::InvalidInput(format!("不是有效目录: {display}"))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -352,14 +367,10 @@ pub(crate) fn list_directory_with_options(
         } else if file_type.is_file() {
             false
         } else {
-            // Validate symlink/junction target before metadata() to avoid outbound UNC probes.
-            match fs::read_link(&entry_path) {
-                Ok(target) => {
-                    is_safe_link_target(&target)
-                        && fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false)
-                }
-                Err(_) => false,
-            }
+            // Walk all hops and intermediate components safely before calling metadata().
+            resolve_safe_local_path_no_unc(&entry_path, 8)
+                .and_then(|resolved| fs::metadata(&resolved).ok())
+                .is_some_and(|m| m.is_dir())
         };
         if !is_dir {
             continue;
@@ -396,64 +407,200 @@ pub(crate) fn list_directory_with_options(
     })
 }
 
-/// Iteratively resolves symlink and NTFS junction hops (up to `max_hops`)
-/// validating every path and link target with `validate_safe_local_path` so
-/// multi-hop symlinks or junctions pointing to UNC/device paths are rejected
-/// before calling `metadata`/`read_dir`/`read_to_string`.
-pub fn resolve_safe_local_path_no_unc(raw: &Path, max_hops: usize) -> Option<PathBuf> {
-    let mut current = raw.to_path_buf();
-    for _ in 0..=max_hops {
-        let cur_str = current.to_str()?;
-        let check_str = match cur_str.strip_prefix(r"\\?\") {
-            Some(rest) if has_windows_drive_prefix(rest) => rest,
-            Some(_) => return None,
-            None => cur_str,
-        };
-        let safe = validate_safe_local_path(check_str).ok()?;
-        let path = PathBuf::from(safe);
-        let sym_meta = fs::symlink_metadata(&path).ok()?;
+#[derive(Debug, Clone)]
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
 
-        let is_reparse = {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                sym_meta.file_type().is_symlink()
-                    || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            }
-            #[cfg(not(windows))]
-            {
-                sym_meta.file_type().is_symlink()
-            }
-        };
-
-        if !is_reparse {
-            return Some(path);
-        }
-
-        match fs::read_link(&path) {
-            Ok(target) => {
-                if !is_safe_link_target(&target) {
-                    return None;
-                }
-                let stripped_target = target
-                    .to_str()
-                    .and_then(|s| s.strip_prefix(r"\\?\"))
-                    .filter(|rest| has_windows_drive_prefix(rest))
-                    .map(PathBuf::from)
-                    .unwrap_or(target);
-                let next = if stripped_target.is_absolute() {
-                    stripped_target
-                } else {
-                    path.parent()?.join(stripped_target)
-                };
-                current = normalize_lexical(&next);
-            }
-            Err(_) if sym_meta.file_type().is_symlink() => return None,
-            // Non-symlink reparse points (e.g. OneDrive cloud placeholders) do not redirect via read_link.
-            Err(_) => return Some(path),
+fn push_path_components_front(queue: &mut VecDeque<OwnedComponent>, path: &Path) {
+    let mut items = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => items.push(OwnedComponent::Prefix(p.as_os_str().to_os_string())),
+            Component::RootDir => items.push(OwnedComponent::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => items.push(OwnedComponent::ParentDir),
+            Component::Normal(n) => items.push(OwnedComponent::Normal(n.to_os_string())),
         }
     }
-    None
+    for item in items.into_iter().rev() {
+        queue.push_front(item);
+    }
+}
+
+#[derive(Debug)]
+enum HopInspect {
+    Regular,
+    Link(PathBuf),
+    NotFound(String),
+    Unsafe(String),
+}
+
+fn inspect_path_component(path: &Path) -> HopInspect {
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return HopInspect::NotFound(format!("路径不存在: {}", format_display_path(path)));
+        }
+        Err(err) => {
+            return HopInspect::Unsafe(format!("无法检查路径 {}: {err}", format_display_path(path)));
+        }
+    };
+
+    let is_reparse = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            sym_meta.file_type().is_symlink()
+                || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            sym_meta.file_type().is_symlink()
+        }
+    };
+
+    if !is_reparse {
+        return HopInspect::Regular;
+    }
+
+    match fs::read_link(path) {
+        Ok(target) => HopInspect::Link(target),
+        Err(_) if sym_meta.file_type().is_symlink() => {
+            HopInspect::Unsafe(format!("无法读取符号链接目标: {}", format_display_path(path)))
+        }
+        // Non-symlink reparse points (e.g. OneDrive cloud placeholders) do not redirect via read_link.
+        Err(_) => HopInspect::Regular,
+    }
+}
+
+fn normalize_initial_safe_path(raw: &Path) -> AppResult<PathBuf> {
+    let raw_str = raw
+        .to_str()
+        .ok_or_else(|| AppError::InvalidInput("路径包含无效编码".to_string()))?;
+    let stripped = strip_safe_verbatim_drive(raw_str)
+        .ok_or_else(|| AppError::InvalidInput("不支持网络路径 (UNC) 或设备路径".to_string()))?;
+    let safe = validate_safe_local_path(stripped)?;
+    let normalized_bare = if safe.len() == 2 && has_windows_drive_prefix(safe) {
+        let letter = safe.as_bytes()[0].to_ascii_uppercase() as char;
+        PathBuf::from(format!("{letter}:\\"))
+    } else {
+        PathBuf::from(safe)
+    };
+    if normalized_bare.is_absolute() {
+        Ok(normalized_bare)
+    } else {
+        let cwd = std::env::current_dir().map_err(AppError::Io)?;
+        let cwd_str = cwd
+            .to_str()
+            .ok_or_else(|| AppError::InvalidInput("当前目录包含无效编码".to_string()))?;
+        let cwd_stripped = strip_safe_verbatim_drive(cwd_str)
+            .ok_or_else(|| AppError::InvalidInput("不支持网络路径 (UNC) 或设备路径".to_string()))?;
+        validate_safe_local_path(cwd_stripped)?;
+        Ok(PathBuf::from(cwd_stripped).join(normalized_bare))
+    }
+}
+
+fn resolve_safe_local_path_with<F>(
+    raw: &Path,
+    max_hops: usize,
+    mut inspect: F,
+) -> AppResult<PathBuf>
+where
+    F: FnMut(&Path) -> HopInspect,
+{
+    let start = normalize_initial_safe_path(raw)?;
+    let mut queue = VecDeque::new();
+    push_path_components_front(&mut queue, &start);
+
+    let mut resolved = PathBuf::new();
+    let mut normal_depth = 0usize;
+    let mut hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            OwnedComponent::Prefix(p) => {
+                resolved.push(p);
+            }
+            OwnedComponent::RootDir => {
+                resolved.push(Path::new(if cfg!(windows) { "\\" } else { "/" }));
+            }
+            OwnedComponent::ParentDir => {
+                if normal_depth > 0 {
+                    resolved.pop();
+                    normal_depth -= 1;
+                }
+            }
+            OwnedComponent::Normal(part) => {
+                resolved.push(part);
+                normal_depth += 1;
+                match inspect(&resolved) {
+                    HopInspect::Regular => {}
+                    HopInspect::NotFound(msg) => return Err(AppError::NotFound(msg)),
+                    HopInspect::Unsafe(msg) => return Err(AppError::InvalidInput(msg)),
+                    HopInspect::Link(target) => {
+                        hops += 1;
+                        if hops > max_hops {
+                            return Err(AppError::InvalidInput(
+                                "符号链接层级过深或存在循环".to_string(),
+                            ));
+                        }
+                        if !is_safe_link_target(&target) {
+                            return Err(AppError::InvalidInput(
+                                "不支持网络路径 (UNC) 或不安全的符号链接目标".to_string(),
+                            ));
+                        }
+                        let target_str = target.to_str().ok_or_else(|| {
+                            AppError::InvalidInput("符号链接目标包含无效编码".to_string())
+                        })?;
+                        let stripped = strip_safe_verbatim_drive(target_str).ok_or_else(|| {
+                            AppError::InvalidInput(
+                                "不支持网络路径 (UNC) 或不安全的符号链接目标".to_string(),
+                            )
+                        })?;
+                        let clean_target = if stripped.len() == 2 && has_windows_drive_prefix(stripped)
+                        {
+                            let letter = stripped.as_bytes()[0].to_ascii_uppercase() as char;
+                            PathBuf::from(format!("{letter}:\\"))
+                        } else {
+                            PathBuf::from(stripped)
+                        };
+                        if clean_target.is_absolute() {
+                            resolved = PathBuf::new();
+                            normal_depth = 0;
+                        } else {
+                            resolved.pop();
+                            normal_depth = normal_depth.saturating_sub(1);
+                        }
+                        push_path_components_front(&mut queue, &clean_target);
+                    }
+                }
+            }
+        }
+    }
+
+    let final_str = resolved
+        .to_str()
+        .ok_or_else(|| AppError::InvalidInput("解析后的路径包含无效编码".to_string()))?;
+    let final_stripped = strip_safe_verbatim_drive(final_str)
+        .ok_or_else(|| AppError::InvalidInput("不支持网络路径 (UNC) 或设备路径".to_string()))?;
+    validate_safe_local_path(final_stripped)?;
+    Ok(PathBuf::from(final_stripped))
+}
+
+/// Incrementally walks every path component from root/drive resolving symlink
+/// and NTFS junction hops (up to `max_hops`), rejecting UNC/device/ADS targets
+/// at every intermediate component and hop before touching downstream entries.
+pub fn resolve_safe_local_path_no_unc_result(raw: &Path, max_hops: usize) -> AppResult<PathBuf> {
+    resolve_safe_local_path_with(raw, max_hops, inspect_path_component)
+}
+
+/// Option-returning wrapper around `resolve_safe_local_path_no_unc_result`.
+pub fn resolve_safe_local_path_no_unc(raw: &Path, max_hops: usize) -> Option<PathBuf> {
+    resolve_safe_local_path_no_unc_result(raw, max_hops).ok()
 }
 
 /// Validates dropped OS paths against local-path safety checks (blocking UNC,
@@ -462,16 +609,23 @@ pub fn resolve_safe_local_path_no_unc(raw: &Path, max_hops: usize) -> Option<Pat
 pub fn inspect_dropped_paths(paths: &[String]) -> Vec<DroppedPathInfo> {
     let mut out = Vec::with_capacity(paths.len());
     for raw in paths {
-        let candidate = match raw.trim().strip_prefix(r"\\?\") {
-            Some(rest) if has_windows_drive_prefix(rest) => rest,
-            Some(_) => continue,
-            None => raw.as_str(),
+        // Reject control characters on the raw input BEFORE trimming.
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        let Some(candidate) = strip_safe_verbatim_drive(raw.trim()) else {
+            continue;
         };
         let Ok(safe) = validate_safe_local_path(candidate) else {
             continue;
         };
-        let path = Path::new(safe);
-        let Some(resolved) = resolve_safe_local_path_no_unc(path, 8) else {
+        let normalized_buf = if safe.len() == 2 && has_windows_drive_prefix(safe) {
+            let letter = safe.as_bytes()[0].to_ascii_uppercase() as char;
+            PathBuf::from(format!("{letter}:\\"))
+        } else {
+            PathBuf::from(safe)
+        };
+        let Some(resolved) = resolve_safe_local_path_no_unc(&normalized_buf, 8) else {
             continue;
         };
         let Ok(meta) = fs::metadata(&resolved) else {
@@ -486,7 +640,7 @@ pub fn inspect_dropped_paths(paths: &[String]) -> Vec<DroppedPathInfo> {
         };
 
         out.push(DroppedPathInfo {
-            path: format_display_path(path),
+            path: format_display_path(&normalized_buf),
             is_dir,
         });
     }
@@ -692,6 +846,63 @@ mod tests {
         assert_eq!(Path::new(&fallback.current_path), base.as_path());
     }
 
+    #[test]
+    fn resolve_safe_local_path_blocks_intermediate_and_multihop_unc_and_cycles() {
+        let base = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let link = Path::new(base).join("link");
+        let sub_path = link.join("sub");
+        let mut seen = Vec::new();
+        let res = resolve_safe_local_path_with(&sub_path, 8, |p| {
+            seen.push(p.to_path_buf());
+            if p == link {
+                HopInspect::Link(PathBuf::from(r"\\attacker\share"))
+            } else {
+                HopInspect::Regular
+            }
+        });
+        assert!(res.is_err());
+        assert!(
+            !seen.iter().any(|p| p.ends_with("sub")),
+            "must stop at intermediate UNC symlink before inspecting sub: {seen:?}"
+        );
+
+        // Multi-hop symlink resolving to \\?\UNC\attacker\share must be rejected.
+        let a = Path::new(base).join("a");
+        let b = Path::new(base).join("b");
+        let multi = resolve_safe_local_path_with(&a.join("sub"), 8, |p| {
+            if p == a {
+                HopInspect::Link(b.clone())
+            } else if p == b {
+                HopInspect::Link(PathBuf::from(r"\\?\UNC\attacker\share"))
+            } else {
+                HopInspect::Regular
+            }
+        });
+        assert!(multi.is_err());
+
+        // Symlink cycle must terminate at max_hops.
+        let cycle = resolve_safe_local_path_with(&a, 4, |p| {
+            if p == a {
+                HopInspect::Link(b.clone())
+            } else {
+                HopInspect::Link(a.clone())
+            }
+        });
+        assert!(cycle.is_err());
+
+        // Valid relative symlink resolves cleanly.
+        let target = Path::new(base).join("real");
+        let ok = resolve_safe_local_path_with(&a.join("sub"), 8, |p| {
+            if p == a {
+                HopInspect::Link(PathBuf::from("real"))
+            } else {
+                HopInspect::Regular
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, target.join("sub"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn list_drives_returns_valid_drive_entries_and_root_has_no_parent() {
@@ -774,6 +985,17 @@ mod tests {
         fs::write(&file, "hi").unwrap();
 
         let dir_str = dir.to_string_lossy().into_owned();
+        // Regression (#33): control char before trim must be rejected; \\?\C: gets trailing backslash.
+        let with_ctrl = format!("\\\\?\\{dir_str}\n");
+        assert!(inspect_dropped_paths(&[with_ctrl]).is_empty());
+        #[cfg(windows)]
+        {
+            let drive = dir_str.get(0..2).unwrap();
+            let bare_drive_items = inspect_dropped_paths(&[format!(r"\\?\{drive}")]);
+            if !bare_drive_items.is_empty() {
+                assert!(bare_drive_items[0].path.ends_with('\\'));
+            }
+        }
         let file_str = file.to_string_lossy().into_owned();
         let verbatim_file = if cfg!(windows) {
             format!(r"\\?\{file_str}")

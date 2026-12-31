@@ -371,6 +371,7 @@
     formError = null;
     try {
       await favoritesDelete(id);
+      if (destroyed) return;
       items = items.filter((item) => item.id !== id);
       confirmDeleteId = null;
       confirmEditDelete = false;
@@ -380,6 +381,7 @@
         filterInputEl?.focus();
       }
     } catch (err) {
+      if (destroyed) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (mode === 'edit') {
         formError = msg;

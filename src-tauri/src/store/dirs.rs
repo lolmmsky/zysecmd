@@ -33,7 +33,7 @@ impl DirStore {
         let target_key = normalize_path_key(&display);
 
         self.db.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| AppError::Db(e.to_string()))?;
+            let tx = crate::store::db::immediate_transaction(conn)?;
             let existing = {
                 let mut stmt = tx
                     .prepare("SELECT path FROM dirs")
@@ -160,6 +160,10 @@ fn clean_display_path(raw: &str) -> Option<String> {
             break;
         }
         s.pop();
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        s.push('\\');
     }
     Some(s)
 }

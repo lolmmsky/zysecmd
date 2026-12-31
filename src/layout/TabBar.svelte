@@ -148,6 +148,11 @@
     tabMenuTabId = null;
   }
 
+  export function closeAllMenus() {
+    closeMenu();
+    closeTabMenu();
+  }
+
   function stopDrag() {
     cleanupDragListeners?.();
     cleanupDragListeners = null;
@@ -326,9 +331,12 @@
           dragActive && dragTargetIndex === idx && dragFromIndex !== null && dragFromIndex < idx && 'drop-after',
         ]}
         onpointerdown={(e) => handleTabPointerDown(e, idx, tab.id)}
-        onclick={() => {
+        onclick={(e) => {
           if (suppressClickOnce) {
             suppressClickOnce = false;
+            return;
+          }
+          if (editingTabId === tab.id || e.detail >= 2) {
             return;
           }
           onSelectTab(tab.id);

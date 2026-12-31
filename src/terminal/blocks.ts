@@ -4,6 +4,7 @@ export interface BlockRecord {
   startLine: number;
   outputStartLine: number;
   endLine: number | null;
+  endCol?: number;
   exitCode: number | null;
   durationMs: number | null;
   getLine: () => number;
@@ -111,6 +112,7 @@ export class BlockTracker {
     durationMs: number | null,
     command?: string,
     getEndLine?: () => number | null,
+    endCol?: number,
   ): BlockRecord | null {
     const block = this.activeBlock;
     if (!block) {
@@ -118,6 +120,7 @@ export class BlockTracker {
     }
     this.activeBlock = null;
     block.endLine = endLine;
+    block.endCol = endCol;
     block.exitCode = exitCode;
     block.durationMs = durationMs;
     if (command !== undefined && command.length > 0) {
@@ -183,7 +186,11 @@ export class BlockTracker {
     return { start: outStart, end };
   }
 
-  extractOutput(block: BlockRecord, readLine: (y: number) => string): string {
+  extractOutput(
+    block: BlockRecord,
+    readLine: (y: number) => string,
+    readPartialLine?: (y: number, endCol: number) => string,
+  ): string {
     const range = this.getOutputRange(block);
     if (!range) {
       return '';
@@ -192,6 +199,12 @@ export class BlockTracker {
     const lines: string[] = [];
     for (let y = range.start; y < range.end; y += 1) {
       lines.push(readLine(y));
+    }
+    if (block.endCol && block.endCol > 0 && range.end >= range.start) {
+      const partial = readPartialLine
+        ? readPartialLine(range.end, block.endCol)
+        : readLine(range.end).slice(0, block.endCol);
+      lines.push(partial);
     }
     let endIdx = lines.length;
     while (endIdx > 0 && lines[endIdx - 1].trim().length === 0) {

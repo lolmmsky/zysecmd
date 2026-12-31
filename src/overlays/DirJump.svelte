@@ -40,6 +40,7 @@
   let editingFavId = $state<number | null>(null);
   let editingName = $state('');
   let renameCancelled = false;
+  let renameSeq = 0;
 
   let requestSeq = 0;
   let mounted = true;
@@ -139,6 +140,7 @@
 
   function startRename(fav: DirFavorite) {
     if (fav.id === null) return;
+    renameSeq += 1;
     renameCancelled = false;
     editingFavId = fav.id;
     editingName = fav.name;
@@ -146,6 +148,7 @@
 
   async function commitRename(fav: DirFavorite) {
     if (fav.id === null || editingFavId !== fav.id) return;
+    const seq = renameSeq;
     const shouldSave = !renameCancelled;
     const nextName = editingName.trim();
     editingFavId = null;
@@ -155,10 +158,13 @@
       await runFavoriteAction(() => onRenameFavorite(fav, nextName));
     }
     await tick();
-    inputEl?.focus();
+    if (mounted && editingFavId === null && renameSeq === seq) {
+      inputEl?.focus();
+    }
   }
 
   function cancelRename() {
+    renameSeq += 1;
     renameCancelled = true;
     editingFavId = null;
     editingName = '';

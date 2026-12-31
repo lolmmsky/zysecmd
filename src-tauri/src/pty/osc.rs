@@ -119,6 +119,10 @@ fn parse_osc6973(rest: &str) -> Option<OscEvent> {
     if rest == "clink;1" {
         return Some(OscEvent::NativeOscIntegration);
     }
+    if let Some(raw_cwd) = rest.strip_prefix("cwd;") {
+        let safe = crate::fs_browse::validate_safe_local_path(raw_cwd).ok()?;
+        return Some(OscEvent::Cwd(safe.to_owned()));
+    }
     let encoded = rest.strip_prefix("cmd;")?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -144,10 +148,10 @@ pub fn parse_osc7_path(raw: &str) -> Option<String> {
     let decoded = String::from_utf8_lossy(&decoded_bytes);
     let path = strip_windows_drive_leading_slash(&decoded);
     if path.is_empty() {
-        None
-    } else {
-        Some(path.to_owned())
+        return None;
     }
+    let safe = crate::fs_browse::validate_safe_local_path(path).ok()?;
+    Some(safe.to_owned())
 }
 
 fn percent_decode_bytes(input: &str) -> Vec<u8> {
@@ -258,6 +262,12 @@ mod tests {
             Some("/home/user/proj".to_string())
         );
         assert_eq!(parse_osc7_path("http://example.com/a"), None);
+
+        // Regression (#2): reject UNC / ADS / device paths encoded in OSC 7.
+        assert_eq!(parse_osc7_path("file:////attacker/share"), None);
+        assert_eq!(parse_osc7_path("file:///%5C%5Cattacker%5Cshare"), None);
+        assert_eq!(parse_osc7_path("file:///C:/a:ads"), None);
+        assert_eq!(parse_osc7_path(r"file:///\??\C:\Windows"), None);
         assert_eq!(
             parse_osc7_path("file:///C:/bad%2G/dir"),
             Some("C:/bad%2G/dir".to_string())
@@ -301,6 +311,18 @@ mod tests {
         let mut scanner = OscScanner::new();
         assert_eq!(scanner.feed(stream.as_bytes()), expected);
         assert_eq!(feed_byte_by_byte(stream.as_bytes()), expected);
+
+        // Regression (#17): OSC 6973 cwd preserves literal %20 without percent-decoding.
+        let raw_cwd_seq = b"\x1b]6973;cwd;C:\\work\\100%20done\x07";
+        assert_eq!(
+            scanner.feed(raw_cwd_seq),
+            vec![OscEvent::Cwd(r"C:\work\100%20done".to_string())]
+        );
+        assert!(scanner.feed(b"\x1b]6973;cwd;\\\\evil\\share\x07").is_empty());
+        assert_eq!(
+            parse_osc7_path("file:///C:/work/100%2520done"),
+            Some("C:/work/100%20done".to_string())
+        );
 
         let clink_bel = b"\x1b]6973;clink;1\x07";
         let clink_st = b"\x1b]6973;clink;1\x1b\\";

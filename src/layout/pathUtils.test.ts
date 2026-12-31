@@ -100,9 +100,12 @@ describe('normalizePathKey', () => {
     expect(normalizePathKey('l:/aisoft/rustcmd/')).toBe('l:/aisoft/rustcmd');
     expect(normalizePathKey('  l:/aisoft/rustcmd///  ')).toBe('l:/aisoft/rustcmd');
     expect(normalizePathKey('C:\\')).toBe('c:/');
+    expect(normalizePathKey('C:')).toBe('c:/');
     expect(normalizePathKey('C:///')).toBe('c:/');
+    expect(normalizePathKey('L:\\aisoft\\\\rustcmd')).toBe('l:/aisoft/rustcmd');
     expect(normalizePathKey('/')).toBe('/');
     expect(normalizePathKey('///')).toBe('/');
+    expect(normalizePathKey('/Home/User')).toBe('/Home/User');
   });
 });
 

@@ -19,6 +19,33 @@
   let containerEl = $state<HTMLDivElement | undefined>();
   let dragging = $state(false);
   let dragRect: DOMRect | null = null;
+  let activePointerId: number | null = null;
+  let capturedEl: HTMLDivElement | null = null;
+
+  function resetDrag() {
+    dragging = false;
+    dragRect = null;
+    if (capturedEl && activePointerId !== null) {
+      try {
+        if (capturedEl.hasPointerCapture(activePointerId)) {
+          capturedEl.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore if element was already detached.
+      }
+    }
+    capturedEl = null;
+    activePointerId = null;
+  }
+
+  $effect(() => {
+    if (node.kind !== 'split' && dragging) {
+      resetDrag();
+    }
+    return () => {
+      resetDrag();
+    };
+  });
 
   function handlePointerDown(e: PointerEvent, splitId: string, dir: 'h' | 'v') {
     if (e.button !== 0 || !containerEl) return;
@@ -26,6 +53,8 @@
     const target = e.currentTarget as HTMLDivElement;
     dragRect = containerEl.getBoundingClientRect();
     dragging = true;
+    activePointerId = e.pointerId;
+    capturedEl = target;
     target.setPointerCapture(e.pointerId);
     updateRatioFromPointer(e, splitId, dir);
   }
@@ -44,14 +73,9 @@
     updateRatioFromPointer(e, splitId, dir);
   }
 
-  function handlePointerUp(e: PointerEvent) {
+  function handlePointerUp() {
     if (!dragging) return;
-    dragging = false;
-    dragRect = null;
-    const target = e.currentTarget as HTMLDivElement;
-    if (target.hasPointerCapture(e.pointerId)) {
-      target.releasePointerCapture(e.pointerId);
-    }
+    resetDrag();
   }
 </script>
 
@@ -85,6 +109,7 @@
       onpointermove={(e) => handlePointerMove(e, node.id, node.dir)}
       onpointerup={handlePointerUp}
       onpointercancel={handlePointerUp}
+      onlostpointercapture={handlePointerUp}
     ></div>
 
     <div class="split-child" style:flex={`${1 - node.ratio} 1 0%`}>

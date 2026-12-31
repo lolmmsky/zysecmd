@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildCdCommand, formatRelativeTime, resolveCdShell } from './format';
+import { buildCdCommand, formatRelativeTime, isCmdShellName, resolveCdShell } from './format';
 
 describe('resolveCdShell', () => {
   it('resolves profile names and executable paths', () => {
@@ -12,6 +12,23 @@ describe('resolveCdShell', () => {
     expect(resolveCdShell('C:\\Program Files\\Git\\bin\\bash.exe')).toBe('bash');
     expect(resolveCdShell('wsl:Ubuntu')).toBe('bash');
     expect(resolveCdShell('wsl.exe')).toBe('bash');
+    expect(resolveCdShell('git-bash.exe')).toBe('bash');
+    expect(resolveCdShell('nu.exe')).toBe('bash');
+    expect(resolveCdShell('zsh')).toBe('bash');
+    expect(resolveCdShell('fish')).toBe('bash');
+    expect(resolveCdShell('sh')).toBe('bash');
+    expect(resolveCdShell('custom-shell')).toBe('bash');
+
+    expect(isCmdShellName('cmd')).toBe(true);
+    expect(isCmdShellName('cmd.exe')).toBe(true);
+    expect(isCmdShellName('C:\\Windows\\System32\\cmd.exe')).toBe(true);
+    expect(isCmdShellName('nu.exe')).toBe(false);
+    expect(isCmdShellName('zsh')).toBe(false);
+    expect(isCmdShellName('fish')).toBe(false);
+    expect(isCmdShellName('sh')).toBe(false);
+    expect(isCmdShellName('git-bash.exe')).toBe(false);
+    expect(isCmdShellName('pwsh.exe')).toBe(false);
+    expect(isCmdShellName('custom-shell')).toBe(false);
   });
 });
 
@@ -67,6 +84,18 @@ describe('buildCdCommand', () => {
     expect(buildCdCommand('/tmp/a b', 'bash')).toEqual({
       ok: true,
       command: "cd '/tmp/a b'\r",
+    });
+    expect(buildCdCommand('~', 'wsl:Ubuntu')).toEqual({
+      ok: true,
+      command: 'cd ~\r',
+    });
+    expect(buildCdCommand('~/', 'bash')).toEqual({
+      ok: true,
+      command: 'cd ~\r',
+    });
+    expect(buildCdCommand("~/my dir/it's here", 'bash')).toEqual({
+      ok: true,
+      command: "cd ~/'my dir/it'\\''s here'\r",
     });
   });
 

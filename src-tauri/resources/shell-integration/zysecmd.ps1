@@ -3,19 +3,24 @@ $global:__ZyseCmdIntegrated = $true
 
 $global:__ZyseCmdOrigPrompt = $function:prompt
 $global:__ZyseCmdHasRun = $false
+$global:__ZyseCmdLastError = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
 $global:__ZyseCmdEsc = [char]0x1b
 $global:__ZyseCmdBel = [char]0x07
 
 function global:prompt {
     $__ok = $?
     $__lastExit = $global:LASTEXITCODE
+    $__curErr = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
     $__esc = $global:__ZyseCmdEsc
     $__bel = $global:__ZyseCmdBel
     $__prefix = ''
 
     if ($global:__ZyseCmdHasRun) {
+        $__isNewPsError = ($null -ne $__curErr) -and (-not [Object]::ReferenceEquals($__curErr, $global:__ZyseCmdLastError))
         $__exitCode = if ($__ok) {
             0
+        } elseif ($__isNewPsError) {
+            1
         } elseif ($null -ne $__lastExit -and $__lastExit -ne 0) {
             $__lastExit
         } else {
@@ -24,10 +29,12 @@ function global:prompt {
         $__prefix += "${__esc}]133;D;${__exitCode}${__bel}"
         $global:__ZyseCmdHasRun = $false
     }
+    $global:__ZyseCmdLastError = $__curErr
 
     if ($PWD.Provider.Name -eq 'FileSystem') {
-        $__cwd = $PWD.ProviderPath
-        $__prefix += "${__esc}]7;file:///${__cwd}${__bel}"
+        $__cwd = $PWD.ProviderPath -replace '\\', '/'
+        $__enc = [Uri]::EscapeDataString($__cwd) -replace '%2F', '/' -replace '%3A', ':'
+        $__prefix += "${__esc}]7;file:///${__enc}${__bel}"
     }
     $__prefix += "${__esc}]133;A${__bel}"
 

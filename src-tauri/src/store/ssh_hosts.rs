@@ -82,6 +82,181 @@ pub fn validate_ssh_token(value: &str, label: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
+pub fn validate_ssh_port_str(value: &str, label: &str) -> AppResult<u16> {
+    if has_control_char(value, false) {
+        return Err(AppError::InvalidInput(format!("{label} 包含非法控制字符")));
+    }
+    if value.trim() != value || value.is_empty() {
+        return Err(AppError::InvalidInput(format!("{label} 格式无效")));
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::InvalidInput(format!("{label} 必须是 1–65535 的数字")));
+    }
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| AppError::InvalidInput(format!("{label} 必须在 1–65535 之间")))?;
+    if port == 0 {
+        return Err(AppError::InvalidInput(format!("{label} 必须在 1–65535 之间")));
+    }
+    Ok(port)
+}
+
+fn validate_ssh_simple_user(value: &str, label: &str) -> AppResult<String> {
+    let trimmed = validate_ssh_token(value, label)?;
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 包含不支持的字符：{trimmed}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_ssh_user(value: &str, label: &str) -> AppResult<String> {
+    let trimmed = validate_ssh_token(value, label)?;
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@'))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 包含不支持的字符：{trimmed}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_ssh_alias(value: &str, label: &str) -> AppResult<String> {
+    let trimmed = validate_ssh_token(value, label)?;
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 包含不支持的字符：{trimmed}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn is_valid_ipv6_inner(inner: &str) -> bool {
+    !inner.is_empty()
+        && inner.contains(':')
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+}
+
+pub fn validate_ssh_host_addr(value: &str, label: &str) -> AppResult<String> {
+    let trimmed = validate_ssh_token(value, label)?;
+    if trimmed.contains('%') || trimmed.contains('@') {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 不能包含 '%' 或 '@'"
+        )));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some(inner) = rest.strip_suffix(']') else {
+            return Err(AppError::InvalidInput(format!("{label} IPv6 地址格式无效")));
+        };
+        if !is_valid_ipv6_inner(inner) {
+            return Err(AppError::InvalidInput(format!("{label} IPv6 地址格式无效")));
+        }
+        return Ok(trimmed);
+    }
+    if trimmed.contains(':') {
+        if is_valid_ipv6_inner(&trimmed) {
+            return Ok(trimmed);
+        }
+        return Err(AppError::InvalidInput(format!("{label} IPv6 地址格式无效")));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 包含不支持的字符：{trimmed}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_ssh_proxy_jump(value: &str, label: &str) -> AppResult<String> {
+    let trimmed = validate_ssh_token(value, label)?;
+    if trimmed.contains('%') || trimmed.contains('"') || trimmed.contains('\'') {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 包含不支持的字符"
+        )));
+    }
+    let hops: Vec<&str> = trimmed.split(',').collect();
+    if hops.is_empty() || hops.len() > 8 {
+        return Err(AppError::InvalidInput(format!(
+            "{label} 跳数必须在 1–8 之间"
+        )));
+    }
+    for hop in hops {
+        if hop.is_empty() {
+            return Err(AppError::InvalidInput(format!("{label} 不能包含空的跳板节点")));
+        }
+        if hop.starts_with('-') {
+            return Err(AppError::InvalidInput(format!("{label} 节点不能以 '-' 开头")));
+        }
+        let host_port = if let Some((user, rest)) = hop.split_once('@') {
+            if rest.contains('@') || rest.is_empty() || rest.starts_with('-') {
+                return Err(AppError::InvalidInput(format!("{label} 节点格式无效：{hop}")));
+            }
+            validate_ssh_simple_user(user, label)?;
+            rest
+        } else {
+            hop
+        };
+
+        if let Some(after_open) = host_port.strip_prefix('[') {
+            let Some((inner, suffix)) = after_open.split_once(']') else {
+                return Err(AppError::InvalidInput(format!(
+                    "{label} IPv6 节点格式无效：{hop}"
+                )));
+            };
+            if !is_valid_ipv6_inner(inner) {
+                return Err(AppError::InvalidInput(format!(
+                    "{label} IPv6 节点格式无效：{hop}"
+                )));
+            }
+            if !suffix.is_empty() {
+                let Some(port_str) = suffix.strip_prefix(':') else {
+                    return Err(AppError::InvalidInput(format!(
+                        "{label} 节点端口格式无效：{hop}"
+                    )));
+                };
+                validate_ssh_port_str(port_str, label)?;
+            }
+        } else if let Some((host, port_str)) = host_port.split_once(':') {
+            if port_str.contains(':') || host.is_empty() || host.starts_with('-') {
+                return Err(AppError::InvalidInput(format!(
+                    "{label} 节点格式无效：{hop}"
+                )));
+            }
+            if !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                return Err(AppError::InvalidInput(format!(
+                    "{label} 节点主机包含不支持的字符：{hop}"
+                )));
+            }
+            validate_ssh_port_str(port_str, label)?;
+        } else if !host_port
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(AppError::InvalidInput(format!(
+                "{label} 节点主机包含不支持的字符：{hop}"
+            )));
+        }
+    }
+    Ok(trimmed)
+}
+
 pub fn validate_ssh_host(item: &SshHost) -> AppResult<SshHost> {
     if has_control_char(&item.name, false) {
         return Err(AppError::InvalidInput("主机名称包含非法控制字符".to_string()));
@@ -91,13 +266,13 @@ pub fn validate_ssh_host(item: &SshHost) -> AppResult<SshHost> {
         return Err(AppError::InvalidInput("主机名称不能为空".to_string()));
     }
 
-    let host = validate_ssh_token(&item.host, "主机地址")?;
+    let host = validate_ssh_host_addr(&item.host, "主机地址")?;
     if item.port == 0 {
         return Err(AppError::InvalidInput("端口必须在 1–65535 之间".to_string()));
     }
 
     let user = match normalize_opt(item.user.as_deref(), false, "用户名")? {
-        Some(v) => Some(validate_ssh_token(&v, "用户名")?),
+        Some(v) => Some(validate_ssh_user(&v, "用户名")?),
         None => None,
     };
 
@@ -110,7 +285,7 @@ pub fn validate_ssh_host(item: &SshHost) -> AppResult<SshHost> {
     };
 
     let proxy_jump = match normalize_opt(item.proxy_jump.as_deref(), false, "跳板机")? {
-        Some(v) => Some(validate_ssh_token(&v, "跳板机")?),
+        Some(v) => Some(validate_ssh_proxy_jump(&v, "跳板机")?),
         None => None,
     };
 
@@ -374,5 +549,30 @@ mod tests {
         bad_host = sample_host("Bad", "10.0.0.1");
         bad_host.extra_args = Some("-L \"unclosed".to_string());
         assert!(validate_ssh_host(&bad_host).is_err());
+
+        // Regression (#1): strict ProxyJump / user / host allowlists
+        for bad_jump in [
+            "%r",
+            "%h",
+            "good,-oProxyCommand=calc",
+            "u@-oProxyCommand=calc",
+            "good,,bastion",
+            ",bastion",
+            "jump:0",
+            "jump:99999",
+            "user@jump -oProxyCommand=calc",
+            "a,b,c,d,e,f,g,h,i",
+            "[::1]:bad",
+        ] {
+            let mut h = sample_host("Bad", "10.0.0.1");
+            h.proxy_jump = Some(bad_jump.to_string());
+            assert!(
+                validate_ssh_host(&h).is_err(),
+                "expected proxy_jump to be rejected: {bad_jump}"
+            );
+        }
+        let mut ok_jump = sample_host("Ok", "10.0.0.1");
+        ok_jump.proxy_jump = Some("alice@jump1:2222,bob@[2001:db8::1]:22".to_string());
+        assert!(validate_ssh_host(&ok_jump).is_ok());
     }
 }

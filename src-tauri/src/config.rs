@@ -348,7 +348,7 @@ fn write_config_atomically(path: &Path, cfg: &AppConfig) -> AppResult<()> {
 
     let toml_text = toml::to_string_pretty(cfg)
         .map_err(|e| AppError::Serialization(format!("failed to serialize config.toml: {e}")))?;
-    let tmp_path = parent.join("config.toml.tmp");
+    let tmp_path = parent.join(format!("config.toml.{}.tmp", uuid::Uuid::new_v4().simple()));
     let write_res = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(toml_text.as_bytes())?;
@@ -382,6 +382,10 @@ fn is_config_toml_path(path: &Path) -> bool {
 pub struct ConfigManager {
     path: PathBuf,
     current: Arc<RwLock<AppConfig>>,
+    /// Serializes full config apply/reload cycles (including `hotkey::update_hotkey`).
+    /// Strict lock order: `apply_lock` -> `db` -> `write_lock` -> `current`.
+    /// The UI main thread never acquires `apply_lock` or `write_lock`.
+    apply_lock: Arc<Mutex<()>>,
     write_lock: Arc<Mutex<()>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
 }
@@ -427,6 +431,7 @@ impl ConfigManager {
         Ok(Self {
             path,
             current: Arc::new(RwLock::new(initial)),
+            apply_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
             watcher: Mutex::new(None),
         })
@@ -458,6 +463,33 @@ impl ConfigManager {
         }
         *current = cfg.clone();
         Ok(cfg)
+    }
+
+    pub fn lock_apply(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.apply_lock.lock()
+    }
+
+    pub fn write_disk_only(&self, cfg: &AppConfig) -> AppResult<PrivacyFilter> {
+        let _guard = self.write_lock.lock();
+        let filter = validate_config(cfg)?;
+        write_config_atomically(&self.path, cfg)?;
+        Ok(filter)
+    }
+
+    pub fn restore_disk_only(&self, cfg: &AppConfig) -> AppResult<()> {
+        let _guard = self.write_lock.lock();
+        let _ = validate_config(cfg)?;
+        write_config_atomically(&self.path, cfg)
+    }
+
+    pub fn commit_memory_only<F>(&self, cfg: AppConfig, filter: PrivacyFilter, on_applied: F) -> AppConfig
+    where
+        F: FnOnce(&AppConfig, PrivacyFilter),
+    {
+        let _guard = self.write_lock.lock();
+        *self.current.write() = cfg.clone();
+        on_applied(&cfg, filter);
+        cfg
     }
 
     pub fn update(&self, new_cfg: AppConfig) -> AppResult<AppConfig> {
@@ -521,6 +553,7 @@ impl ConfigManager {
 
         let config_path = self.path.clone();
         let current = Arc::clone(&self.current);
+        let apply_lock = Arc::clone(&self.apply_lock);
         let write_lock = Arc::clone(&self.write_lock);
         let spawn_res = std::thread::Builder::new()
             .name("zysecmd-config-watcher".to_string())
@@ -534,9 +567,10 @@ impl ConfigManager {
                         }
                     }
 
-                    // Serialize disk read + validation + in-memory swap with update_with(),
-                    // but release `write_lock` BEFORE calling `hotkey::update_hotkey` (which
-                    // dispatches to the main thread) to prevent lock-inversion deadlocks.
+                    // Hold `apply_lock` across the entire reload cycle so watcher never races
+                    // with `config_update` or `backup_import`. The main thread never acquires
+                    // `apply_lock` or `write_lock`, so calling `hotkey::update_hotkey` is safe.
+                    let _apply_guard = apply_lock.lock();
                     let (mut next_cfg, filter, prev_hk, hk_changed) = {
                         let _guard = write_lock.lock();
                         let text = match fs::read_to_string(&config_path) {
@@ -642,72 +676,70 @@ fn is_valid_http_url(trimmed: &str) -> bool {
     !host.is_empty()
 }
 
-pub fn is_allowed_external(target: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExternalTarget {
+    Url(String),
+    LocalPath(PathBuf),
+}
+
+fn has_blocked_extension(path: &str) -> bool {
+    let stripped = path.trim_end_matches(['.', ' ']);
+    let ext = Path::new(stripped)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    ext.is_some_and(|e| BLOCKED_EXTENSIONS.contains(&e.as_str()))
+}
+
+fn resolve_allowed_external_target(target: &str) -> Option<ExternalTarget> {
     if target.chars().any(|c| c.is_ascii_control()) {
-        return false;
+        return None;
     }
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
 
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return is_valid_http_url(trimmed);
+        return is_valid_http_url(trimmed).then(|| ExternalTarget::Url(trimmed.to_string()));
     }
 
     if trimmed.contains("://") {
-        return false;
+        return None;
     }
 
-    let bytes = trimmed.as_bytes();
-    // Block UNC shares (\\server\share, //server/share) and Windows device paths (\\?\, \\.\).
-    if matches!(bytes, [b'\\' | b'/', b'\\' | b'/', ..]) {
-        return false;
+    let safe = crate::fs_browse::validate_safe_local_path(trimmed).ok()?;
+    if has_blocked_extension(safe) {
+        return None;
     }
-
-    let has_windows_drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/');
-    // Reject any colon outside the Windows drive prefix (blocks schemes and NTFS ADS streams).
-    let colon_blocked = if has_windows_drive {
-        trimmed[2..].contains(':')
-    } else {
-        trimmed.contains(':')
-    };
-    if colon_blocked {
-        return false;
+    let resolved = crate::fs_browse::resolve_safe_local_path_no_unc(Path::new(safe), 8)?;
+    let meta = fs::metadata(&resolved).ok()?;
+    if meta.is_dir() {
+        return Some(ExternalTarget::LocalPath(resolved));
     }
-
-    let path = Path::new(trimmed);
-    if path.is_dir() {
-        return true;
-    }
-    if path.is_file() {
-        let stripped = trimmed.trim_end_matches(['.', ' ']);
-        let ext = Path::new(stripped)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if let Some(ext) = ext {
-            if BLOCKED_EXTENSIONS.contains(&ext.as_str()) {
-                return false;
-            }
+    if meta.is_file() {
+        if has_blocked_extension(&resolved.to_string_lossy()) {
+            return None;
         }
-        return true;
+        return Some(ExternalTarget::LocalPath(resolved));
     }
 
-    false
+    None
+}
+
+pub fn is_allowed_external(target: &str) -> bool {
+    resolve_allowed_external_target(target).is_some()
 }
 
 pub fn open_external(target: &str) -> AppResult<()> {
-    if !is_allowed_external(target) {
-        return Err(AppError::InvalidInput(format!(
+    match resolve_allowed_external_target(target) {
+        Some(ExternalTarget::Url(url)) => open::that_detached(url).map_err(AppError::Io),
+        Some(ExternalTarget::LocalPath(path)) => open::that_detached(path).map_err(AppError::Io),
+        None => Err(AppError::InvalidInput(format!(
             "blocked external target: {target}"
-        )));
+        ))),
     }
-    open::that_detached(target.trim()).map_err(AppError::Io)
 }
 
 #[cfg(test)]
@@ -1065,6 +1097,27 @@ mod tests {
         assert!(!is_allowed_external(&unsafe_chm.to_string_lossy()));
         assert!(!is_allowed_external(&unsafe_jar.to_string_lossy()));
         assert!(!is_allowed_external(&unsafe_scf.to_string_lossy()));
+
+        // Trailing dots/spaces on blocked extensions must be blocked.
+        assert!(has_blocked_extension(r"C:\dir\evil.exe."));
+        assert!(has_blocked_extension(r"C:\dir\evil.bat  "));
+        assert!(!has_blocked_extension(r"C:\dir\notes.txt"));
+
+        // Regression (#2): symlink with benign .txt extension targeting .exe must be blocked.
+        #[cfg(windows)]
+        {
+            let link_txt = dir.join("innocent.txt");
+            if std::os::windows::fs::symlink_file(&unsafe_exe, &link_txt).is_ok() {
+                assert!(!is_allowed_external(&link_txt.to_string_lossy()));
+            }
+        }
+        #[cfg(unix)]
+        {
+            let link_txt = dir.join("innocent.txt");
+            if std::os::unix::fs::symlink(&unsafe_exe, &link_txt).is_ok() {
+                assert!(!is_allowed_external(&link_txt.to_string_lossy()));
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

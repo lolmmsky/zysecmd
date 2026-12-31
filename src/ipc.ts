@@ -19,12 +19,14 @@ export interface PromptReadyEvent {
 
 export interface CommandStartEvent {
   paneId: string;
+  seq: number;
   command: string | null;
   startedAt: number;
 }
 
 export interface CommandEndEvent {
   paneId: string;
+  seq: number;
   exitCode: number | null;
   durationMs: number | null;
   command: string | null;
@@ -155,6 +157,12 @@ export interface AppBootstrapPayload {
   layoutJson: string | null;
   startHidden?: boolean;
   dirFavorites?: DirFavorite[];
+  isPrimary?: boolean;
+  pendingCwds?: string[];
+}
+
+export interface PrimaryChangedEvent {
+  isPrimary: boolean;
 }
 
 export interface OpenCwdEvent {
@@ -276,6 +284,7 @@ export async function ptySpawn(
   cols: number,
   rows: number,
   onChunk: (bytes: Uint8Array) => void,
+  paneId: string | null = null,
 ): Promise<SpawnResult> {
   const onData = new Channel<ArrayBuffer | ArrayBufferView | number[]>();
   onData.onmessage = (payload) => {
@@ -287,6 +296,7 @@ export async function ptySpawn(
     cwd,
     cols,
     rows,
+    paneId,
     onData,
   });
 }
@@ -503,6 +513,7 @@ export async function ptySpawnSsh(
   cols: number,
   rows: number,
   onChunk: (bytes: Uint8Array) => void,
+  paneId: string | null = null,
 ): Promise<SpawnResult> {
   const onData = new Channel<ArrayBuffer | ArrayBufferView | number[]>();
   onData.onmessage = (payload) => {
@@ -513,6 +524,7 @@ export async function ptySpawnSsh(
     target,
     cols,
     rows,
+    paneId,
     onData,
   });
 }
@@ -578,4 +590,10 @@ export function onOpenCwd(handler: (event: OpenCwdEvent) => void): Promise<Unlis
 
 export function onQuitRequested(handler: () => void): Promise<UnlistenFn> {
   return listen<void>('app://quit-requested', () => handler());
+}
+
+export function onPrimaryChanged(
+  handler: (event: PrimaryChangedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<PrimaryChangedEvent>('app://primary-changed', (e) => handler(e.payload));
 }

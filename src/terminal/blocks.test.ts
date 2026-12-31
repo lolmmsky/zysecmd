@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { BlockMetaCoordinator, type CommandEndMeta } from './blockMeta';
 import { BlockTracker, formatDuration, shouldNotify, type BlockRecord } from './blocks';
 
 describe('BlockTracker navigation', () => {
@@ -190,6 +191,13 @@ describe('BlockTracker extractOutput', () => {
     expect(tracker.extractOutput(blockWithEndFn, (y) => shiftedBuffer2[y] ?? '')).toBe(
       'alpha\nbeta',
     );
+
+    // Regression (#25): preserve partial final line when endCol > 0 (no trailing newline).
+    tracker.startBlock(30, 'printf', () => 30, 31);
+    const partialBlock = tracker.finishBlock(31, 0, 10, undefined, () => 31, 5)!;
+    expect(
+      tracker.extractOutput(partialBlock, () => 'helloPS> '),
+    ).toBe('hello');
   });
 });
 
@@ -221,5 +229,60 @@ describe('formatDuration', () => {
     expect(formatDuration(3200)).toBe('3.2s');
     expect(formatDuration(59_990)).toBe('1m 0s');
     expect(formatDuration(72_000)).toBe('1m 12s');
+  });
+});
+
+describe('BlockMetaCoordinator', () => {
+  it('pairs blocks by seq even when finish precedes start, end precedes finish, or alt-screen skips occur', () => {
+    const applied: Array<{ id: number; meta: CommandEndMeta }> = [];
+    const coord = new BlockMetaCoordinator(10, (block, meta) => {
+      applied.push({ id: block.id, meta });
+    });
+    const tracker = new BlockTracker();
+
+    // Case 1: alternate-screen command skipped between two normal commands (no queue drift).
+    const b1 = tracker.startBlock(1);
+    coord.onBlockStarted(b1);
+    coord.onCommandStartEvent(1, 'echo one');
+    tracker.finishBlock(2, 0, null);
+    coord.onBlockFinished(b1);
+    coord.onCommandEndEvent(1, { exitCode: 0, durationMs: 10, command: 'echo one' });
+
+    coord.onSkippedCommandStarted();
+    coord.onCommandStartEvent(2, 'vim');
+    coord.onSkippedCommandFinished();
+    coord.onCommandEndEvent(2, { exitCode: 0, durationMs: 500, command: 'vim' });
+
+    // Case 2: finishBlockSync happens before CommandStart event arrives.
+    const b2 = tracker.startBlock(3);
+    coord.onBlockStarted(b2);
+    tracker.finishBlock(4, 2, null);
+    coord.onBlockFinished(b2);
+    coord.onCommandEndEvent(3, { exitCode: 2, durationMs: 25, command: 'false' });
+    coord.onCommandStartEvent(3, 'false');
+
+    expect(applied).toEqual([
+      { id: b1.id, meta: { exitCode: 0, durationMs: 10, command: 'echo one' } },
+      { id: b2.id, meta: { exitCode: 2, durationMs: 25, command: 'false' } },
+    ]);
+    expect(b2.command).toBe('false');
+  });
+
+  it('cleans up pruned and auto-closed blocks without leaking stale slots', () => {
+    const applied: number[] = [];
+    const coord = new BlockMetaCoordinator(10, (block) => {
+      applied.push(block.id);
+    });
+    const tracker = new BlockTracker();
+    const b1 = tracker.startBlock(1);
+    coord.onBlockStarted(b1);
+    coord.onBlockAutoClosed(b1);
+    coord.onCommandStartEvent(1, 'orphan');
+    coord.onCommandEndEvent(1, { exitCode: 0, durationMs: 5, command: 'orphan' });
+
+    const b2 = tracker.startBlock(2);
+    coord.onBlockStarted(b2);
+    coord.onBlockPruned(new Set([b2.id]));
+    expect(applied).toEqual([]);
   });
 });

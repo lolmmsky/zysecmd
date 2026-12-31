@@ -14,4 +14,7 @@ pub use history::{
     frecency_score, HistoryHit, HistoryStore, PrivacyFilter, DEFAULT_IGNORE_PATTERNS,
 };
 pub use layouts::{LayoutSummary, LayoutsStore, LAST_SESSION_KEY};
-pub use ssh_hosts::{validate_ssh_host, validate_ssh_token, SshHost, SshHostsStore};
+pub use ssh_hosts::{
+    validate_ssh_alias, validate_ssh_host, validate_ssh_host_addr, validate_ssh_port_str,
+    validate_ssh_proxy_jump, validate_ssh_token, validate_ssh_user, SshHost, SshHostsStore,
+};

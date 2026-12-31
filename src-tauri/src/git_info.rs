@@ -47,15 +47,16 @@ fn find_repo_location(start: &Path) -> Option<RepoLocation> {
     let mut current = start;
     for _ in 0..MAX_ANCESTOR_DEPTH {
         let dot_git = current.join(".git");
-        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if fs::symlink_metadata(&dot_git).is_ok() {
+            let safe_dot_git = resolve_safe_local_path_no_unc(&dot_git, 8)?;
+            let meta = fs::metadata(&safe_dot_git).ok()?;
             if meta.is_dir() {
                 return Some(RepoLocation {
                     repo_root: current.to_path_buf(),
-                    git_dir: dot_git,
+                    git_dir: safe_dot_git,
                 });
             }
             if meta.is_file() {
-                let safe_dot_git = resolve_safe_local_path_no_unc(&dot_git, 8)?;
                 let text = fs::read_to_string(safe_dot_git).ok()?;
                 let gitdir_raw = parse_gitdir_file(&text)?;
                 let resolved = resolve_gitdir_path(current, &gitdir_raw)?;
@@ -73,6 +74,54 @@ fn find_repo_location(start: &Path) -> Option<RepoLocation> {
         current = current.parent()?;
     }
     None
+}
+
+fn local_git_config_has_custom_filter(git_dir: &Path) -> bool {
+    let cfg_path = git_dir.join("config");
+    let Some(safe_cfg) = resolve_safe_local_path_no_unc(&cfg_path, 8) else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(safe_cfg) else {
+        return false;
+    };
+    config_text_has_custom_filter(&content)
+}
+
+fn config_text_has_custom_filter(content: &str) -> bool {
+    let mut section_kind: u8 = 0; // 0 = other, 1 = filter, 2 = core
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let h = header.trim().to_ascii_lowercase();
+            section_kind = if h.starts_with("filter ") || h == "filter" {
+                1
+            } else if h == "core" {
+                2
+            } else {
+                0
+            };
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let k = key.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if section_kind == 1 && matches!(k.as_str(), "clean" | "process" | "smudge") && !v.is_empty() {
+                return true;
+            }
+            if section_kind == 2
+                && k == "fsmonitor"
+                && !v.is_empty()
+                && !v.eq_ignore_ascii_case("false")
+                && v != "0"
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_gitdir_file(content: &str) -> Option<String> {
@@ -128,13 +177,20 @@ fn parse_head_content(content: &str) -> Option<(String, bool)> {
 
 fn is_git_dirty(repo_root: &Path, timeout: Duration) -> bool {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
         .arg(repo_root)
         .arg("--no-optional-locks")
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
         .arg("core.untrackedCache=false")
+        .arg("-c")
+        .arg("core.pager=cat")
+        .arg("-c")
+        .arg("diff.external=")
+        .arg("-c")
+        .arg("status.submoduleSummary=false")
         .arg("status")
         .arg("--porcelain=v1")
         .arg("-uno")
@@ -165,9 +221,8 @@ fn is_git_dirty(repo_root: &Path, timeout: Duration) -> bool {
                     match pipe.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+                            if !has_output && buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
                                 has_output = true;
-                                break;
                             }
                         }
                     }
@@ -179,26 +234,11 @@ fn is_git_dirty(repo_root: &Path, timeout: Duration) -> bool {
     }
 
     let deadline = Instant::now() + timeout;
-    let mut dirty = false;
     loop {
-        if !dirty {
-            if let Ok(found) = rx.try_recv() {
-                dirty = found;
-                if dirty {
-                    // We already know the repo has tracked changes; stop polling stdout.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return true;
-                }
-            }
-        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return false;
-                }
-                if dirty {
-                    return true;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 return rx.recv_timeout(remaining).unwrap_or(false);
@@ -231,7 +271,11 @@ pub fn inspect_git_info(cwd: &str) -> Option<GitInfo> {
     let head_path = resolve_safe_local_path_no_unc(&repo.git_dir.join("HEAD"), 8)?;
     let head_text = fs::read_to_string(head_path).ok()?;
     let (branch, detached) = parse_head_content(&head_text)?;
-    let dirty = is_git_dirty(&repo.repo_root, GIT_STATUS_TIMEOUT);
+    let dirty = if local_git_config_has_custom_filter(&repo.git_dir) {
+        false
+    } else {
+        is_git_dirty(&repo.repo_root, GIT_STATUS_TIMEOUT)
+    };
 
     Some(GitInfo {
         branch,
@@ -373,5 +417,16 @@ mod tests {
         assert!(detached.detached);
         assert_eq!(detached.branch.len(), 7);
         assert!(!detached.dirty);
+
+        // Regression (#22): detect custom filter.clean / core.fsmonitor hooks.
+        assert!(config_text_has_custom_filter(
+            "[filter \"evil\"]\n  clean = calc.exe\n"
+        ));
+        assert!(config_text_has_custom_filter(
+            "[core]\n  fsmonitor = /tmp/hook\n"
+        ));
+        assert!(!config_text_has_custom_filter(
+            "[core]\n  repositoryformatversion = 0\n  fsmonitor = false\n"
+        ));
     }
 }

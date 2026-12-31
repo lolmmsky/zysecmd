@@ -9,14 +9,18 @@ pub struct ShellProfile {
     pub shell_integration: bool,
 }
 
-/// Auto-detects available shell profiles with `cmd` always at index 0.
+/// Auto-detects available shell profiles (`cmd` first on Windows; `$SHELL`/POSIX shells elsewhere).
 pub fn detect_profiles() -> Vec<ShellProfile> {
+    #[cfg(windows)]
     let mut profiles = vec![ShellProfile {
         name: "cmd".to_string(),
         command: "cmd.exe".to_string(),
         args: Vec::new(),
         shell_integration: true,
     }];
+
+    #[cfg(not(windows))]
+    let profiles = detect_unix_profiles();
 
     #[cfg(windows)]
     {
@@ -143,8 +147,57 @@ fn parse_reg_install_path(output: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
+fn detect_unix_profiles() -> Vec<ShellProfile> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_shell = |path: &str| {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_file() {
+            return;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string());
+        if seen.insert(trimmed.to_string()) {
+            let is_bash = base.eq_ignore_ascii_case("bash");
+            out.push(ShellProfile {
+                name: base,
+                command: trimmed.to_string(),
+                args: Vec::new(),
+                shell_integration: is_bash,
+            });
+        }
+    };
+    if let Ok(env_shell) = std::env::var("SHELL") {
+        push_shell(&env_shell);
+    }
+    for candidate in ["/bin/zsh", "/bin/bash", "/usr/bin/fish", "/bin/sh"] {
+        push_shell(candidate);
+    }
+    if out.is_empty() {
+        out.push(ShellProfile {
+            name: "sh".to_string(),
+            command: "/bin/sh".to_string(),
+            args: Vec::new(),
+            shell_integration: false,
+        });
+    }
+    out
+}
+
 #[cfg(windows)]
-fn hidden_command(program: &str) -> std::process::Command {
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+#[cfg(windows)]
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(program);
@@ -200,7 +253,7 @@ fn detect_windows_powershell() -> Option<String> {
 fn detect_git_bash() -> Option<PathBuf> {
     let exists = |p: &Path| p.is_file();
 
-    if let Ok(output) = hidden_command("reg.exe")
+    if let Ok(output) = hidden_command(system32_exe("reg.exe"))
         .args(["query", r"HKLM\SOFTWARE\GitForWindows", "/v", "InstallPath"])
         .output()
     {
@@ -231,7 +284,7 @@ fn detect_git_bash() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn detect_wsl_distros() -> Vec<String> {
-    let output = match hidden_command("wsl.exe").args(["-l", "-q"]).output() {
+    let output = match hidden_command(system32_exe("wsl.exe")).args(["-l", "-q"]).output() {
         Ok(out) if out.status.success() => out,
         _ => return Vec::new(),
     };

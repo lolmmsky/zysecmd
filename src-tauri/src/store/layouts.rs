@@ -23,6 +23,11 @@ impl LayoutsStore {
     }
 
     pub fn save(&self, name: &str, json: &str, now_ms: i64) -> AppResult<()> {
+        if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(AppError::InvalidInput(
+                "layout name contains illegal control characters".to_string(),
+            ));
+        }
         let name = name.trim();
         if name.is_empty() {
             return Err(AppError::InvalidInput(

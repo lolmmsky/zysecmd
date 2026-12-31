@@ -3,7 +3,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -191,6 +191,10 @@ pub fn parse_hotkey(raw: &str) -> AppResult<Option<HotKey>> {
     Ok(Some(HotKey::new(modifiers, code)))
 }
 
+pub fn is_registered() -> bool {
+    ACTIVE_ENABLED.load(Ordering::Acquire)
+}
+
 fn apply_hotkey_on_main_thread(next: Option<HotKey>, label: &str) -> AppResult<()> {
     MANAGER.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -202,6 +206,11 @@ fn apply_hotkey_on_main_thread(next: Option<HotKey>, label: &str) -> AppResult<(
                 "全局快捷键管理器尚未初始化或当前环境不支持".to_string(),
             ));
         };
+
+        if state.current_hotkey == next && (next.is_none() || ACTIVE_ENABLED.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
 
         let prev = state.current_hotkey.take();
         if let Some(old_hk) = prev {
@@ -323,14 +332,24 @@ pub fn update_hotkey(app: &AppHandle, combo: &str) -> AppResult<()> {
     }
 
     let (tx, rx) = mpsc::sync_channel::<AppResult<()>>(1);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_clone = Arc::clone(&cancelled);
     app.run_on_main_thread(move || {
+        if cancelled_clone.load(Ordering::Acquire) {
+            return;
+        }
         let res = apply_hotkey_on_main_thread(parsed, &trimmed);
         let _ = tx.send(res);
     })
     .map_err(|e| AppError::Tauri(format!("failed to schedule hotkey update: {e}")))?;
 
-    rx.recv_timeout(UPDATE_TIMEOUT)
-        .map_err(|_| AppError::Config("更新全局快捷键超时".to_string()))?
+    match rx.recv_timeout(UPDATE_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            Err(AppError::Config("更新全局快捷键超时".to_string()))
+        }
+    }
 }
 
 pub fn shutdown_on_main_thread() {
@@ -405,5 +424,15 @@ mod tests {
                 "expected hotkey to be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn is_registered_reflects_active_flag() {
+        let prev = ACTIVE_ENABLED.load(Ordering::Acquire);
+        ACTIVE_ENABLED.store(false, Ordering::Release);
+        assert!(!is_registered());
+        ACTIVE_ENABLED.store(true, Ordering::Release);
+        assert!(is_registered());
+        ACTIVE_ENABLED.store(prev, Ordering::Release);
     }
 }

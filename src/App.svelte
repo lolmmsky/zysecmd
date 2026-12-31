@@ -21,6 +21,7 @@
     onConfigChanged,
     onDirFavoritesChanged,
     onOpenCwd,
+    onPrimaryChanged,
     onQuitRequested,
     onWindowHidden,
     onWindowShown,
@@ -45,7 +46,7 @@
   import type DirBrowserType from './overlays/DirBrowser.svelte';
   import type DirJumpType from './overlays/DirJump.svelte';
   import type FavoritesType from './overlays/Favorites.svelte';
-  import { buildCdCommand, resolveCdShell, type CdShellKind } from './overlays/format';
+  import { buildCdCommand, isCmdShellName, resolveCdShell, type CdShellKind } from './overlays/format';
   import type HistorySearchType from './overlays/HistorySearch.svelte';
   import type LaunchConfigsType from './overlays/LaunchConfigs.svelte';
   import type SshManagerType from './overlays/SshManager.svelte';
@@ -201,9 +202,11 @@
   let settingsOpen = $state(false);
   let settingsInitialTab = $state<'general' | 'appearance'>('general');
   let settingsRef = $state<ReturnType<typeof SettingsType> | undefined>();
+  let tabBarRef = $state<ReturnType<typeof TabBar> | undefined>();
   let loadingOverlay = $state<OverlayKind | null>(null);
 
   let pendingClose = $state<PendingClose | null>(null);
+  let closeCheckInFlight = false;
   let dirFavorites = $state<DirFavorite[]>([]);
   let activeGitInfo = $state<GitInfo | null>(null);
   let gitRefreshTick = $state(0);
@@ -219,8 +222,11 @@
   let nextIdCounter = 0;
   let overlayLoadToken = 0;
   let windowLabel = 'main';
+  let isPrimaryWindow = $state(false);
   let windowFocused = true;
   let windowHidden = $state(false);
+  let sawWindowVisibilityEvent = false;
+  const queuedOpenCwds: string[] = [];
   let notificationPermissionAsked = false;
   let statusTimer: ReturnType<typeof setTimeout> | null = null;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -301,7 +307,8 @@
   }
 
   function isCmdProfile(profileName: string): boolean {
-    return resolveProfileShellKind(profileName) === 'cmd';
+    const profile = profiles.find((p) => p.name === profileName);
+    return isCmdShellName(profile ? profile.command : profileName);
   }
 
   function isWslProfile(profileName: string): boolean {
@@ -652,7 +659,14 @@
     const pane = paneMap.get(leafId);
     if (!pane) return;
     requestAnimationFrame(() => {
-      if (activeTab?.activePaneId === leafId) {
+      if (
+        activeTab?.activePaneId === leafId &&
+        !windowHidden &&
+        !searchOpen &&
+        !isAnyOverlayOpen() &&
+        !pendingClose &&
+        !isUiEditable(document.activeElement)
+      ) {
         pane.focus();
       }
     });
@@ -701,13 +715,9 @@
         if (
           activeTab &&
           activeTab.activePaneId === leafId &&
+          !windowHidden &&
           !searchOpen &&
-          !commandPaletteOpen &&
-          !launchConfigsOpen &&
-          !historyOpen &&
-          !dirJumpOpen &&
-          !favoritesOpen &&
-          !settingsOpen &&
+          !isAnyOverlayOpen() &&
           !pendingClose
         ) {
           focusLeaf(leafId);
@@ -747,6 +757,7 @@
   }
 
   async function openSearch() {
+    tabBarRef?.closeAllMenus();
     closeOverlays(false);
     searchOpen = true;
     await tick();
@@ -787,6 +798,11 @@
   }
 
   async function openOverlayLazy(kind: OverlayKind, settingsTab?: 'general' | 'appearance') {
+    tabBarRef?.closeAllMenus();
+    pendingDroppedDir = null;
+    if (kind !== 'favorites') {
+      pendingFavoriteForParams = null;
+    }
     const token = ++overlayLoadToken;
     loadingOverlay = kind;
     try {
@@ -900,6 +916,7 @@
       closeOverlays(true);
       return;
     }
+    pendingFavoriteForParams = null;
     void openOverlayLazy('favorites');
   }
 
@@ -983,7 +1000,11 @@
     if (cleaned.trim().length === 0) return;
     const text = execute ? `${cleaned}\r` : cleaned;
     const sent = pane.sendInput(text);
-    if (sent && execute && pane.usesSyntheticCmdHistory()) {
+    if (!sent) {
+      showTransientStatus('当前窗格已退出');
+      return;
+    }
+    if (execute && pane.usesSyntheticCmdHistory()) {
       void historyRecordBestEffort({
         command: cleaned,
         cwd: pane.getCwd(),
@@ -1118,7 +1139,11 @@
       if (!trimmed) {
         return { ok: false, reason: '目录路径为空' };
       }
-      resolvedPath = windowsPathToWsl(trimmed) ?? trimmed;
+      const normalizedTilde =
+        trimmed === '~' || trimmed.startsWith('~\\')
+          ? trimmed.replace(/\\/g, '/')
+          : trimmed;
+      resolvedPath = windowsPathToWsl(normalizedTilde) ?? normalizedTilde;
     } else {
       try {
         resolvedPath = await fsResolveDir(targetPath, leafCwd || null);
@@ -1215,6 +1240,7 @@
   }
 
   function createTab(profileName?: string, initialCwd = '') {
+    pendingDroppedDir = null;
     const profile = profileName ?? getDefaultProfile();
     const leaf = createLeaf(profile, initialCwd);
     const tabTitle = initialCwd ? (cwdBasename(initialCwd) || profile) : profile;
@@ -1235,6 +1261,7 @@
   }
 
   function createSshTab(label: string, target: SshConnectTarget) {
+    pendingDroppedDir = null;
     const leafId = makeId('leaf');
     const title = label.trim() || 'ssh';
     const pane = new TerminalPane({
@@ -1359,6 +1386,7 @@
   }
 
   async function requestCloseMultipleTabs(tabIds: string[], message: string) {
+    if (pendingClose !== null || closeCheckInFlight) return;
     const targets = tabIds.filter((id) => tabs.some((t) => t.id === id) && !closingTabs.has(id));
     if (targets.length === 0) return;
     if (!confirmCloseRunning) {
@@ -1367,6 +1395,7 @@
       }
       return;
     }
+    closeCheckInFlight = true;
     for (const id of targets) {
       closingTabs.add(id);
     }
@@ -1377,6 +1406,7 @@
           return tab ? listLeaves(tab.root).map((leaf) => hasRunningProcess(leaf.id)) : [];
         }),
       );
+      if (pendingClose !== null) return;
       const stillOpen = targets.filter((id) => tabs.some((t) => t.id === id));
       if (stillOpen.length === 0) return;
       if (checks.some(Boolean)) {
@@ -1387,6 +1417,7 @@
         }
       }
     } finally {
+      closeCheckInFlight = false;
       for (const id of targets) {
         closingTabs.delete(id);
       }
@@ -1413,6 +1444,7 @@
   }
 
   function splitActive(dir: SplitDir) {
+    pendingDroppedDir = null;
     if (!activeTab) return;
     const currentLeaf = findLeaf(activeTab.root, activeTab.activePaneId);
     if (!currentLeaf) return;
@@ -1442,6 +1474,7 @@
   }
 
   function handleFocusPane(leafId: string) {
+    pendingDroppedDir = null;
     if (!activeTab || activeTab.activePaneId === leafId) return;
     const idx = tabs.findIndex((t) => t.id === activeTab.id);
     if (idx < 0) return;
@@ -1462,6 +1495,7 @@
   }
 
   function focusDirection(dir: FocusDir) {
+    pendingDroppedDir = null;
     if (!activeTab) return;
     const nextId = moveFocus(activeTab.root, activeTab.activePaneId, dir);
     if (nextId === activeTab.activePaneId) return;
@@ -1509,15 +1543,17 @@
   }
 
   async function requestClosePane(tabId: string, leafId: string) {
+    if (pendingClose !== null || closeCheckInFlight) return;
     if (closingPanes.has(leafId) || closingTabs.has(tabId)) return;
     if (!confirmCloseRunning) {
       performClosePane(tabId, leafId);
       return;
     }
+    closeCheckInFlight = true;
     closingPanes.add(leafId);
     try {
       const running = await hasRunningProcess(leafId);
-      if (closingTabs.has(tabId)) return;
+      if (pendingClose !== null || closingTabs.has(tabId)) return;
       const tab = tabs.find((t) => t.id === tabId);
       if (!tab || !findLeaf(tab.root, leafId)) return;
       if (running) {
@@ -1526,11 +1562,13 @@
         performClosePane(tabId, leafId);
       }
     } finally {
+      closeCheckInFlight = false;
       closingPanes.delete(leafId);
     }
   }
 
   async function requestCloseTab(tabId: string) {
+    if (pendingClose !== null || closeCheckInFlight) return;
     if (closingTabs.has(tabId)) return;
     const tab = tabs.find((t) => t.id === tabId);
     if (!tab) return;
@@ -1538,23 +1576,26 @@
       performCloseTab(tabId);
       return;
     }
+    closeCheckInFlight = true;
     closingTabs.add(tabId);
     try {
       const checks = await Promise.all(
         listLeaves(tab.root).map((leaf) => hasRunningProcess(leaf.id)),
       );
-      if (!tabs.some((t) => t.id === tabId)) return;
+      if (pendingClose !== null || !tabs.some((t) => t.id === tabId)) return;
       if (checks.some(Boolean)) {
         pendingClose = { kind: 'tab', tabId };
       } else {
         performCloseTab(tabId);
       }
     } finally {
+      closeCheckInFlight = false;
       closingTabs.delete(tabId);
     }
   }
 
   function performClosePane(tabId: string, leafId: string) {
+    pendingDroppedDir = null;
     const idx = tabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
     const tab = tabs[idx];
@@ -1587,7 +1628,7 @@
   }
 
   function shouldMinimizeToTray(): boolean {
-    return windowLabel === 'main' && (appConfig?.general.minimize_to_tray ?? true);
+    return isPrimaryWindow && (appConfig?.general.minimize_to_tray ?? true);
   }
 
   async function flushLastSession() {
@@ -1601,7 +1642,7 @@
     }
     if (
       bootComplete &&
-      windowLabel === 'main' &&
+      isPrimaryWindow &&
       !skipSessionAutosave &&
       pendingRestoreLayout === null &&
       tabs.length > 0
@@ -1618,6 +1659,7 @@
   }
 
   function performCloseTab(tabId: string) {
+    pendingDroppedDir = null;
     const idx = tabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
     const tab = tabs[idx];
@@ -1936,6 +1978,13 @@
       return;
     }
 
+    if (searchOpen && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearch(true);
+      return;
+    }
+
     const action = resolveAction(
       e,
       appConfig?.keybindings ?? {},
@@ -2029,7 +2078,7 @@
   $effect(() => {
     if (
       !bootComplete ||
-      windowLabel !== 'main' ||
+      !isPrimaryWindow ||
       skipSessionAutosave ||
       pendingRestoreLayout !== null ||
       tabs.length === 0
@@ -2046,7 +2095,7 @@
     autosaveTimer = setTimeout(() => {
       autosaveTimer = null;
       if (
-        windowLabel !== 'main' ||
+        !isPrimaryWindow ||
         skipSessionAutosave ||
         pendingRestoreLayout !== null ||
         tabs.length === 0
@@ -2082,6 +2131,7 @@
     let unlistenHidden: (() => void) | null = null;
     let unlistenShown: (() => void) | null = null;
     let unlistenOpenCwd: (() => void) | null = null;
+    let unlistenPrimary: (() => void) | null = null;
     let unlistenQuitRequested: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
 
@@ -2096,62 +2146,77 @@
 
     const currentWin = getCurrentWindow();
     windowLabel = currentWin.label;
+    isPrimaryWindow = windowLabel === 'main';
 
-    if (windowLabel === 'main') {
-      void currentWin
-        .onCloseRequested(async (event) => {
-          if (allowClose) return;
-          event.preventDefault();
-          if (closingInProgress || quittingInProgress) return;
-          closingInProgress = true;
-          try {
-            await flushLastSession();
-            if (shouldMinimizeToTray()) {
-              await windowHideToTray();
-              closingInProgress = false;
-              return;
-            }
-            allowClose = true;
-            await currentWin.close();
-          } catch (err) {
-            allowClose = false;
+    void currentWin
+      .onCloseRequested(async (event) => {
+        if (!isPrimaryWindow || allowClose) return;
+        event.preventDefault();
+        if (closingInProgress || quittingInProgress) return;
+        closingInProgress = true;
+        try {
+          await flushLastSession();
+          if (shouldMinimizeToTray()) {
+            await windowHideToTray();
             closingInProgress = false;
-            console.error('failed to handle main window close:', err);
-            errorMessage = err instanceof Error ? err.message : String(err);
+            return;
           }
-        })
-        .then((unlisten) => {
-          if (cancelled) {
-            unlisten();
-          } else {
-            unlistenClose = unlisten;
-          }
-        })
-        .catch((err) => {
-          console.error('failed to register onCloseRequested handler:', err);
-        });
-
-      void onQuitRequested(() => {
-        if (cancelled || quittingInProgress) return;
-        quittingInProgress = true;
-        void flushLastSession().finally(() => {
-          void appQuitNow();
-        });
+          allowClose = true;
+          await currentWin.close();
+        } catch (err) {
+          allowClose = false;
+          closingInProgress = false;
+          console.error('failed to handle primary window close:', err);
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
       })
-        .then((unlisten) => {
-          if (cancelled) {
-            unlisten();
-          } else {
-            unlistenQuitRequested = unlisten;
-          }
-        })
-        .catch((err) => {
-          console.error('failed to register app://quit-requested listener:', err);
-        });
-    }
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenClose = unlisten;
+        }
+      })
+      .catch((err) => {
+        console.error('failed to register onCloseRequested handler:', err);
+      });
 
-    void onWindowHidden(() => {
+    void onQuitRequested(() => {
+      if (cancelled || quittingInProgress) return;
+      quittingInProgress = true;
+      void flushLastSession().finally(() => {
+        void appQuitNow();
+      });
+    })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenQuitRequested = unlisten;
+        }
+      })
+      .catch((err) => {
+        console.error('failed to register app://quit-requested listener:', err);
+      });
+
+    const primaryPromise = onPrimaryChanged((event) => {
       if (cancelled) return;
+      isPrimaryWindow = event.isPrimary;
+    })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenPrimary = unlisten;
+        }
+      })
+      .catch((err) => {
+        console.error('failed to register app://primary-changed listener:', err);
+      });
+
+    const hiddenPromise = onWindowHidden(() => {
+      if (cancelled) return;
+      sawWindowVisibilityEvent = true;
       windowHidden = true;
       windowFocused = false;
       for (const pane of paneMap.values()) {
@@ -2169,9 +2234,13 @@
         console.error('failed to register app://window-hidden listener:', err);
       });
 
-    void onWindowShown((event) => {
+    const shownPromise = onWindowShown((event) => {
       if (cancelled) return;
+      sawWindowVisibilityEvent = true;
       windowHidden = false;
+      if (!bootComplete) {
+        return;
+      }
       if (tabs.length === 0) {
         if (!event.suppressDefaultTab) {
           createTab(getDefaultProfile());
@@ -2192,9 +2261,14 @@
         console.error('failed to register app://window-shown listener:', err);
       });
 
-    void onOpenCwd(({ cwd }) => {
+    const openCwdPromise = onOpenCwd(({ cwd }) => {
       if (cancelled) return;
+      sawWindowVisibilityEvent = true;
       windowHidden = false;
+      if (!bootComplete) {
+        queuedOpenCwds.push(cwd);
+        return;
+      }
       closeOverlays(false);
       createTab(getDefaultProfile(), cwd);
       setTabPanesActive(activeTab, true);
@@ -2316,11 +2390,17 @@
 
     void (async () => {
       try {
+        await Promise.all([primaryPromise, hiddenPromise, shownPromise, openCwdPromise]);
+        if (cancelled) return;
         const boot = await appBootstrap();
         if (cancelled) return;
-        if (windowLabel === 'main' && boot.startHidden) {
-          windowHidden = true;
-          windowFocused = false;
+        isPrimaryWindow = boot.isPrimary ?? (windowLabel === 'main');
+        if (isPrimaryWindow && boot.startHidden && !sawWindowVisibilityEvent) {
+          const currentlyVisible = await currentWin.isVisible().catch(() => false);
+          if (!currentlyVisible && !sawWindowVisibilityEvent) {
+            windowHidden = true;
+            windowFocused = false;
+          }
         }
         detectedProfiles = boot.profiles;
         dirFavorites = boot.dirFavorites ?? [];
@@ -2348,11 +2428,11 @@
             createTab(getDefaultProfile());
           }
         } else if (bootstrap?.initialCwd) {
-          if (windowLabel === 'main') {
+          if (isPrimaryWindow) {
             skipSessionAutosave = true;
           }
           createTab(getDefaultProfile(), bootstrap.initialCwd);
-        } else if (windowLabel === 'main') {
+        } else if (isPrimaryWindow) {
           if (restoreSessionMode === 'never') {
             createTab(getDefaultProfile());
           } else {
@@ -2378,6 +2458,15 @@
           createTab(getDefaultProfile());
         }
         bootComplete = true;
+
+        const pendingCwds = [...(boot.pendingCwds ?? []), ...queuedOpenCwds.splice(0)];
+        if (pendingCwds.length > 0) {
+          windowHidden = false;
+          for (const cwd of pendingCwds) {
+            createTab(getDefaultProfile(), cwd);
+          }
+          setTabPanesActive(activeTab, true);
+        }
       } catch (err) {
         if (!cancelled) {
           errorMessage = err instanceof Error ? err.message : String(err);
@@ -2404,6 +2493,8 @@
       unlistenShown = null;
       unlistenOpenCwd?.();
       unlistenOpenCwd = null;
+      unlistenPrimary?.();
+      unlistenPrimary = null;
       unlistenQuitRequested?.();
       unlistenQuitRequested = null;
       unlistenDragDrop?.();
@@ -2434,6 +2525,7 @@
 <main class="app-shell">
   {#if tabs.length > 0}
     <TabBar
+      bind:this={tabBarRef}
       {tabs}
       {activeTabId}
       {profiles}

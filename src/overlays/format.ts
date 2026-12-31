@@ -19,10 +19,21 @@ function stripControlChars(input: string): string {
   return out;
 }
 
+export function isCmdShellName(profileOrCommand: string): boolean {
+  const base =
+    profileOrCommand.trim().split(/[\\/]/).pop()?.toLowerCase() ??
+    profileOrCommand.trim().toLowerCase();
+  return base === 'cmd' || base === 'cmd.exe';
+}
+
 export function resolveCdShell(profileOrCommand: string): CdShellKind {
   const base =
     profileOrCommand.trim().split(/[\\/]/).pop()?.toLowerCase() ??
     profileOrCommand.trim().toLowerCase();
+
+  if (isCmdShellName(base)) {
+    return 'cmd';
+  }
 
   if (
     base === 'pwsh' ||
@@ -33,18 +44,8 @@ export function resolveCdShell(profileOrCommand: string): CdShellKind {
     return 'pwsh';
   }
 
-  if (
-    base === 'bash' ||
-    base === 'bash.exe' ||
-    base === 'git-bash' ||
-    base === 'wsl' ||
-    base === 'wsl.exe' ||
-    base.startsWith('wsl:')
-  ) {
-    return 'bash';
-  }
-
-  return 'cmd';
+  // Default custom/unknown shells (bash, zsh, fish, sh, nu, wsl, git-bash.exe) to POSIX quoting.
+  return 'bash';
 }
 
 export function buildCdCommand(path: string, shellOrProfile: string): CdCommandResult {
@@ -60,6 +61,15 @@ export function buildCdCommand(path: string, shellOrProfile: string): CdCommandR
   }
 
   if (kind === 'bash') {
+    const trimmed = clean.trim();
+    if (trimmed === '~' || trimmed === '~/') {
+      return { ok: true, command: 'cd ~\r' };
+    }
+    if (trimmed.startsWith('~/')) {
+      const rest = trimmed.slice(2);
+      const escapedRest = rest.replace(/'/g, "'\\''");
+      return { ok: true, command: `cd ~/'${escapedRest}'\r` };
+    }
     const escaped = clean.replace(/'/g, "'\\''");
     return { ok: true, command: `cd '${escaped}'\r` };
   }
